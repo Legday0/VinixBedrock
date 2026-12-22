@@ -1,0 +1,16 @@
+name: VinixBedrock
+version: 8.3.0
+main: com.vinixmc.bedrock.VinixBedrockPlugin
+api-version: '1.21'
+depend: [packetevents, floodgate]
+loadbefore: [Geyser-Spigot]
+description: Bedrock visual bridge with embedded VinixMC resource pack (auto-synced to Geyser-Spigot).
+commands:
+  vinixbedrock:
+    description: Manage VinixBedrock configuration, status, and unified diagnostics
+    usage: /vinixbedrock <reload|status|debug>
+    permission: vinixbedrock.admin
+permissions:
+  vinixbedrock.admin:
+    description: Allows managing VinixBedrock commands
+    default: op

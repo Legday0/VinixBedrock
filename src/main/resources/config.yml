@@ -1,0 +1,19 @@
+# VinixBedrock Configuration
+
+# 3D drop shadows on TextDisplay holograms and custom-named entities
+hologram-shadows: true
+
+# Shadow style when hologram-shadows is true: dual (crisp 1px shadow) | baked (static 45° shadow)
+hologram-shadow-mode: dual
+
+# Keep vertical TextDisplay holograms strictly upright on Bedrock (true = on, false = off)
+vertical-billboard: true
+
+# Show the Java-style Tab List overlay on Bedrock (press Tab on PC or tap TAB on mobile)
+bedrock-tab-list: true
+
+# Render stained glass panes flat in inventories & chest GUIs like Java Edition
+flat-glass-panes: true
+
+# Hide invisible ItemFrames (e.g. ImageFrame) on Bedrock without hiding real Glow Item Frames
+invisible-item-frames: true

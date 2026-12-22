@@ -1,0 +1,279 @@
+{
+  "format_version": 1,
+  "items": {
+    "minecraft:popped_chorus_fruit": [
+      {
+        "name": "vinix_gui_glass_pane",
+        "custom_model_data": 97501,
+        "icon": "vinix_flat_glass_pane",
+        "display_name": "Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_white_stained_glass_pane",
+        "custom_model_data": 97502,
+        "icon": "vinix_flat_white_stained_glass_pane",
+        "display_name": "White Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_orange_stained_glass_pane",
+        "custom_model_data": 97503,
+        "icon": "vinix_flat_orange_stained_glass_pane",
+        "display_name": "Orange Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_magenta_stained_glass_pane",
+        "custom_model_data": 97504,
+        "icon": "vinix_flat_magenta_stained_glass_pane",
+        "display_name": "Magenta Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_light_blue_stained_glass_pane",
+        "custom_model_data": 97505,
+        "icon": "vinix_flat_light_blue_stained_glass_pane",
+        "display_name": "Light Blue Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_yellow_stained_glass_pane",
+        "custom_model_data": 97506,
+        "icon": "vinix_flat_yellow_stained_glass_pane",
+        "display_name": "Yellow Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_lime_stained_glass_pane",
+        "custom_model_data": 97507,
+        "icon": "vinix_flat_lime_stained_glass_pane",
+        "display_name": "Lime Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_pink_stained_glass_pane",
+        "custom_model_data": 97508,
+        "icon": "vinix_flat_pink_stained_glass_pane",
+        "display_name": "Pink Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_gray_stained_glass_pane",
+        "custom_model_data": 97509,
+        "icon": "vinix_flat_gray_stained_glass_pane",
+        "display_name": "Gray Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_light_gray_stained_glass_pane",
+        "custom_model_data": 97510,
+        "icon": "vinix_flat_light_gray_stained_glass_pane",
+        "display_name": "Light Gray Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_cyan_stained_glass_pane",
+        "custom_model_data": 97511,
+        "icon": "vinix_flat_cyan_stained_glass_pane",
+        "display_name": "Cyan Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_purple_stained_glass_pane",
+        "custom_model_data": 97512,
+        "icon": "vinix_flat_purple_stained_glass_pane",
+        "display_name": "Purple Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_blue_stained_glass_pane",
+        "custom_model_data": 97513,
+        "icon": "vinix_flat_blue_stained_glass_pane",
+        "display_name": "Blue Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_brown_stained_glass_pane",
+        "custom_model_data": 97514,
+        "icon": "vinix_flat_brown_stained_glass_pane",
+        "display_name": "Brown Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_green_stained_glass_pane",
+        "custom_model_data": 97515,
+        "icon": "vinix_flat_green_stained_glass_pane",
+        "display_name": "Green Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_red_stained_glass_pane",
+        "custom_model_data": 97516,
+        "icon": "vinix_flat_red_stained_glass_pane",
+        "display_name": "Red Stained Glass Pane",
+        "allow_offhand": true
+      },
+      {
+        "name": "vinix_gui_black_stained_glass_pane",
+        "custom_model_data": 97517,
+        "icon": "vinix_flat_black_stained_glass_pane",
+        "display_name": "Black Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:glass_pane": [
+      {
+        "name": "vinix_flat_glass_pane",
+        "custom_model_data": 97501,
+        "icon": "vinix_flat_glass_pane",
+        "display_name": "Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:white_stained_glass_pane": [
+      {
+        "name": "vinix_flat_white_stained_glass_pane",
+        "custom_model_data": 97502,
+        "icon": "vinix_flat_white_stained_glass_pane",
+        "display_name": "White Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:orange_stained_glass_pane": [
+      {
+        "name": "vinix_flat_orange_stained_glass_pane",
+        "custom_model_data": 97503,
+        "icon": "vinix_flat_orange_stained_glass_pane",
+        "display_name": "Orange Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:magenta_stained_glass_pane": [
+      {
+        "name": "vinix_flat_magenta_stained_glass_pane",
+        "custom_model_data": 97504,
+        "icon": "vinix_flat_magenta_stained_glass_pane",
+        "display_name": "Magenta Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:light_blue_stained_glass_pane": [
+      {
+        "name": "vinix_flat_light_blue_stained_glass_pane",
+        "custom_model_data": 97505,
+        "icon": "vinix_flat_light_blue_stained_glass_pane",
+        "display_name": "Light Blue Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:yellow_stained_glass_pane": [
+      {
+        "name": "vinix_flat_yellow_stained_glass_pane",
+        "custom_model_data": 97506,
+        "icon": "vinix_flat_yellow_stained_glass_pane",
+        "display_name": "Yellow Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:lime_stained_glass_pane": [
+      {
+        "name": "vinix_flat_lime_stained_glass_pane",
+        "custom_model_data": 97507,
+        "icon": "vinix_flat_lime_stained_glass_pane",
+        "display_name": "Lime Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:pink_stained_glass_pane": [
+      {
+        "name": "vinix_flat_pink_stained_glass_pane",
+        "custom_model_data": 97508,
+        "icon": "vinix_flat_pink_stained_glass_pane",
+        "display_name": "Pink Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:gray_stained_glass_pane": [
+      {
+        "name": "vinix_flat_gray_stained_glass_pane",
+        "custom_model_data": 97509,
+        "icon": "vinix_flat_gray_stained_glass_pane",
+        "display_name": "Gray Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:light_gray_stained_glass_pane": [
+      {
+        "name": "vinix_flat_light_gray_stained_glass_pane",
+        "custom_model_data": 97510,
+        "icon": "vinix_flat_light_gray_stained_glass_pane",
+        "display_name": "Light Gray Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:cyan_stained_glass_pane": [
+      {
+        "name": "vinix_flat_cyan_stained_glass_pane",
+        "custom_model_data": 97511,
+        "icon": "vinix_flat_cyan_stained_glass_pane",
+        "display_name": "Cyan Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:purple_stained_glass_pane": [
+      {
+        "name": "vinix_flat_purple_stained_glass_pane",
+        "custom_model_data": 97512,
+        "icon": "vinix_flat_purple_stained_glass_pane",
+        "display_name": "Purple Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:blue_stained_glass_pane": [
+      {
+        "name": "vinix_flat_blue_stained_glass_pane",
+        "custom_model_data": 97513,
+        "icon": "vinix_flat_blue_stained_glass_pane",
+        "display_name": "Blue Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:brown_stained_glass_pane": [
+      {
+        "name": "vinix_flat_brown_stained_glass_pane",
+        "custom_model_data": 97514,
+        "icon": "vinix_flat_brown_stained_glass_pane",
+        "display_name": "Brown Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:green_stained_glass_pane": [
+      {
+        "name": "vinix_flat_green_stained_glass_pane",
+        "custom_model_data": 97515,
+        "icon": "vinix_flat_green_stained_glass_pane",
+        "display_name": "Green Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:red_stained_glass_pane": [
+      {
+        "name": "vinix_flat_red_stained_glass_pane",
+        "custom_model_data": 97516,
+        "icon": "vinix_flat_red_stained_glass_pane",
+        "display_name": "Red Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ],
+    "minecraft:black_stained_glass_pane": [
+      {
+        "name": "vinix_flat_black_stained_glass_pane",
+        "custom_model_data": 97517,
+        "icon": "vinix_flat_black_stained_glass_pane",
+        "display_name": "Black Stained Glass Pane",
+        "allow_offhand": true
+      }
+    ]
+  }
+}
