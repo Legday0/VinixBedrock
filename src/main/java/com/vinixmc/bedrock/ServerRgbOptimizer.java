@@ -961,6 +961,145 @@ public final class ServerRgbOptimizer {
     }
 
     /**
+     * Generates a complete, valid Bedrock JSON UI {@code ui/pocket_containers.json} containing the 19 built-in
+     * plus up to 24 dynamically discovered server-specific 24-bit Chest GUI title color layers for Pocket UI.
+     */
+    static String buildPocketContainersJson(List<int[]> dynamicChest24Rgb) {
+        int[][] builtin = BedrockChatPacketListener.getBuiltinChest24BitColors();
+        int dynCount = dynamicChest24Rgb != null
+                ? Math.min(BedrockChatPacketListener.MAX_DYNAMIC_CHEST24, dynamicChest24Rgb.size())
+                : 0;
+        int[][] all = new int[builtin.length + dynCount][4];
+        System.arraycopy(builtin, 0, all, 0, builtin.length);
+        for (int i = 0; i < dynCount; i++) {
+            int[] rgb = dynamicChest24Rgb.get(i);
+            all[builtin.length + i] = new int[]{
+                    BedrockChatPacketListener.DYNAMIC_CHEST24_MARKER_START + i,
+                    rgb[0] & 0xFF, rgb[1] & 0xFF, rgb[2] & 0xFF
+            };
+        }
+
+        StringBuilder stripExpr = new StringBuilder("#chest_title_raw");
+        for (int[] c : all) {
+            stripExpr.append(String.format(Locale.ROOT, " - '\\u%04x'", c[0]));
+        }
+        String stripStr = stripExpr.toString();
+
+        StringBuilder sb = new StringBuilder(16384 + dynCount * 768);
+        sb.append("{\n");
+        sb.append("  \"namespace\": \"pocket_containers\",\n\n");
+        sb.append("  \"vinix_container_header_panel\": {\n");
+        sb.append("    \"type\": \"panel\",\n");
+        sb.append("    \"layer\": 2,\n");
+        sb.append("    \"size\": [ \"50%\", \"27px\" ],\n");
+        sb.append("    \"anchor_from\": \"top_middle\",\n");
+        sb.append("    \"anchor_to\": \"top_left\",\n");
+        sb.append("    \"controls\": [\n");
+        sb.append("      {\n");
+        sb.append("        \"header_background\": {\n");
+        sb.append("          \"type\": \"image\",\n");
+        sb.append("          \"texture\": \"textures/ui/header_bar\"\n");
+        sb.append("        }\n");
+        sb.append("      },\n");
+        sb.append("      {\n");
+        sb.append("        \"pocket_title_wrap\": {\n");
+        sb.append("          \"type\": \"panel\",\n");
+        sb.append("          \"layer\": 2,\n");
+        sb.append("          \"anchor_from\": \"center\",\n");
+        sb.append("          \"anchor_to\": \"center\",\n");
+        sb.append("          \"size\": [ \"100%\", \"100%\" ],\n");
+        sb.append("          \"property_bag\": {\n");
+        sb.append("            \"#chest_title_raw\": \"$container_title\"\n");
+        sb.append("          },\n");
+        sb.append("          \"controls\": [\n");
+        sb.append("            {\n");
+        sb.append("              \"pocket_title_default\": {\n");
+        sb.append("                \"type\": \"label\",\n");
+        sb.append("                \"layer\": 2,\n");
+        sb.append("                \"anchor_from\": \"center\",\n");
+        sb.append("                \"anchor_to\": \"center\",\n");
+        sb.append("                \"font_type\": \"default\",\n");
+        sb.append("                \"backup_font_type\": \"default\",\n");
+        sb.append("                \"shadow\": false,\n");
+        sb.append("                \"color\": \"$pocket_title_text_color\",\n");
+        sb.append("                \"text\": \"$container_title\",\n");
+        sb.append("                \"enable_profanity_filter\": true,\n");
+        sb.append("                \"bindings\": [\n");
+        sb.append("                  {\n");
+        sb.append("                    \"binding_type\": \"view\",\n");
+        sb.append("                    \"source_control_name\": \"pocket_title_wrap\",\n");
+        sb.append("                    \"source_property_name\": \"((").append(stripStr).append(") = #chest_title_raw)\",\n");
+        sb.append("                    \"target_property_name\": \"#visible\"\n");
+        sb.append("                  }\n");
+        sb.append("                ]\n");
+        sb.append("              }\n");
+        sb.append("            }");
+
+        for (int i = 0; i < all.length; i++) {
+            int[] c = all[i];
+            sb.append(",\n            {\n");
+            sb.append("              \"pocket_rgb_").append(i).append("\": {\n");
+            sb.append("                \"type\": \"label\",\n");
+            sb.append("                \"layer\": 2,\n");
+            sb.append("                \"anchor_from\": \"center\",\n");
+            sb.append("                \"anchor_to\": \"center\",\n");
+            sb.append("                \"font_type\": \"default\",\n");
+            sb.append("                \"backup_font_type\": \"default\",\n");
+            sb.append("                \"shadow\": false,\n");
+            sb.append("                \"localize\": false,\n");
+            sb.append(String.format(Locale.ROOT, "                \"color\": [ %.4f, %.4f, %.4f ],\n",
+                    c[1] / 255.0, c[2] / 255.0, c[3] / 255.0));
+            sb.append("                \"text\": \"#chest_title_clean\",\n");
+            sb.append("                \"bindings\": [\n");
+            sb.append("                  {\n");
+            sb.append("                    \"binding_type\": \"view\",\n");
+            sb.append("                    \"source_control_name\": \"pocket_title_wrap\",\n");
+            sb.append(String.format(Locale.ROOT, "                    \"source_property_name\": \"(not ((#chest_title_raw - '\\u%04x') = #chest_title_raw))\",\n", c[0]));
+            sb.append("                    \"target_property_name\": \"#visible\"\n");
+            sb.append("                  },\n");
+            sb.append("                  {\n");
+            sb.append("                    \"binding_type\": \"view\",\n");
+            sb.append("                    \"source_control_name\": \"pocket_title_wrap\",\n");
+            sb.append("                    \"source_property_name\": \"(").append(stripStr).append(")\",\n");
+            sb.append("                    \"target_property_name\": \"#chest_title_clean\"\n");
+            sb.append("                  }\n");
+            sb.append("                ]\n");
+            sb.append("              }\n");
+            sb.append("            }");
+        }
+
+        sb.append("\n          ]\n");
+        sb.append("        }\n");
+        sb.append("      }\n");
+        sb.append("    ]\n");
+        sb.append("  },\n\n");
+        sb.append("  \"header_area\": {\n");
+        sb.append("    \"type\": \"panel\",\n");
+        sb.append("    \"controls\": [\n");
+        sb.append("      {\n");
+        sb.append("        \"x@common.legacy_pocket_close_button\": {\n");
+        sb.append("          \"layer\": 3\n");
+        sb.append("        }\n");
+        sb.append("      },\n");
+        sb.append("      {\n");
+        sb.append("        \"inventory_header@pocket_containers.header_panel\": {\n");
+        sb.append("          \"$header_label\": \"chestScreen.header.player\",\n");
+        sb.append("          \"$localize_title\": true\n");
+        sb.append("        }\n");
+        sb.append("      },\n");
+        sb.append("      {\n");
+        sb.append("        \"container_header@pocket_containers.vinix_container_header_panel\": {\n");
+        sb.append("          \"layer\": 2,\n");
+        sb.append("          \"anchor_from\": \"top_middle\"\n");
+        sb.append("        }\n");
+        sb.append("      }\n");
+        sb.append("    ]\n");
+        sb.append("  }\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    /**
      * Automatically selects server-specific 24-bit Chest GUI title colors (up to 24 dynamic layers in
      * {@code ui/chest_screen.json}) plus any available proportional PNG basis palettes, and stages a
      * tailored {@code plugins/VinixBedrock/data/VinixMC-optimized.mcpack} promoted safely on next restart.
@@ -1005,7 +1144,7 @@ public final class ServerRgbOptimizer {
         }
 
         String embSha = plugin.getEmbeddedPackSha256Hex();
-        StringBuilder sigBuilder = new StringBuilder("v8.5.9-univ-chest24|").append(embSha).append('|');
+        StringBuilder sigBuilder = new StringBuilder("v8.5.10-pocket-chest24|").append(embSha).append('|');
 
         List<String> dynamicPaletteLines = new ArrayList<>(pairCount * 2 + 2);
         if (pairCount > 0) {
@@ -1167,6 +1306,9 @@ public final class ServerRgbOptimizer {
         byte[] dynamicChestScreenBytes = (dynamicChest24 != null && !dynamicChest24.isEmpty())
                 ? buildChestScreenJson(dynamicChest24).getBytes(StandardCharsets.UTF_8)
                 : null;
+        byte[] dynamicPocketContainersBytes = (dynamicChest24 != null && !dynamicChest24.isEmpty())
+                ? buildPocketContainersJson(dynamicChest24).getBytes(StandardCharsets.UTF_8)
+                : null;
 
         boolean[][][] normalMasks = null;
         boolean[][][] boldMasks = null;
@@ -1188,6 +1330,7 @@ public final class ServerRgbOptimizer {
             int versionPatch = Math.abs(sigHash.hashCode() % 900) + 100;
             Set<Integer> paintedExistingPages = new HashSet<>();
             boolean wroteChestScreen = false;
+            boolean wrotePocketContainers = false;
 
             Enumeration<? extends ZipEntry> en = zf.entries();
             while (en.hasMoreElements()) {
@@ -1206,6 +1349,9 @@ public final class ServerRgbOptimizer {
                 } else if ("ui/chest_screen.json".equals(name) && dynamicChestScreenBytes != null) {
                     bytes = dynamicChestScreenBytes;
                     wroteChestScreen = true;
+                } else if ("ui/pocket_containers.json".equals(name) && dynamicPocketContainersBytes != null) {
+                    bytes = dynamicPocketContainersBytes;
+                    wrotePocketContainers = true;
                 } else if (!paintsByPage.isEmpty() && name.startsWith("font/glyph_") && name.endsWith(".png") && name.length() == 17) {
                     int page = Integer.parseInt(name.substring(11, 13), 16);
                     List<CellPaint> paints = paintsByPage.get(page);
@@ -1241,6 +1387,11 @@ public final class ServerRgbOptimizer {
             if (dynamicChestScreenBytes != null && !wroteChestScreen) {
                 zos.putNextEntry(new ZipEntry("ui/chest_screen.json"));
                 zos.write(dynamicChestScreenBytes);
+                zos.closeEntry();
+            }
+            if (dynamicPocketContainersBytes != null && !wrotePocketContainers) {
+                zos.putNextEntry(new ZipEntry("ui/pocket_containers.json"));
+                zos.write(dynamicPocketContainersBytes);
                 zos.closeEntry();
             }
 

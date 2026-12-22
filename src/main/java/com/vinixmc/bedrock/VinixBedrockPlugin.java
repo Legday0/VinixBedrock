@@ -1728,7 +1728,7 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             }
             boolean bossHide = false, tabOrder = false, tabShadowNoBold = false, tabShadowTint24 = false;
             boolean hudItalicSync = false, chatItalicSync = false, sbItalicSync = false;
-            boolean tab24 = false, chatHud24 = false, abClean = false, titleClean = false, chatScr24 = false, sb24 = false, chest24 = false;
+            boolean tab24 = false, chatHud24 = false, abClean = false, titleClean = false, chatScr24 = false, sb24 = false, chest24 = false, pocketChest24 = false;
             int hudBytes = 0, rowSlots = 0, hdrFtrSlots = 0, emojiShadowSheets = 0;
             int uiBleedChecked = 0, uiBleedOk = 0;
             try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(in, java.nio.charset.StandardCharsets.UTF_8)) {
@@ -1775,6 +1775,9 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
                     } else if ("ui/chest_screen.json".equals(name)) {
                         String s = new String(zis.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                         chest24 = s.contains("\"chest_rgb_16\"");
+                    } else if ("ui/pocket_containers.json".equals(name)) {
+                        String s = new String(zis.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                        pocketChest24 = s.contains("\"pocket_rgb_16\"");
                     } else if (name.startsWith("font/glyph_6") && name.endsWith(".png") && name.length() == 17) {
                         char hex = Character.toUpperCase(name.charAt(12));
                         if ((hex >= '0' && hex <= '9') || hex == 'A') {
@@ -1807,13 +1810,13 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             boolean uiNoCjk = (cjkUiEntries == 0);
             boolean shadowItalicSync = hudItalicSync && chatItalicSync && sbItalicSync;
             boolean allOk = bossHide && tabOrder && tabShadowNoBold && shadowItalicSync && tabShadowTint24
-                    && tab24 && chatHud24 && chatScr24 && abClean && titleClean && sb24 && chest24 && emojiSh25
+                    && tab24 && chatHud24 && chatScr24 && abClean && titleClean && sb24 && chest24 && pocketChest24 && emojiSh25
                     && alphaBleed && uiNoCjk;
             String packLine = (allOk ? "[ALL PASS] " : "[CHECK FAILED] ")
                     + "bossHide=" + bossHide + " tabOrder=" + tabOrder
                     + " tabShadow(noBold=" + tabShadowNoBold + ",italicSync=" + shadowItalicSync + ",tint24=" + tabShadowTint24 + ")"
                     + " hud(ab=" + abClean + ",title=" + titleClean + ")"
-                    + " 24bit(sb=" + sb24 + ",tab=" + tab24 + ",chat=" + (chatHud24 && chatScr24) + ",chest=" + chest24 + ")"
+                    + " 24bit(sb=" + sb24 + ",tab=" + tab24 + ",chat=" + (chatHud24 && chatScr24) + ",chest=" + (chest24 && pocketChest24) + ")"
                     + " emojiSh25=" + emojiSh25
                     + " gui(alphaBleed=" + alphaBleed + ",uiNoCjk=" + uiNoCjk + (cjkUiEntries > 0 ? "[" + cjkUiEntries + "CJK!]" : "") + ")";
             int hudKb = hudBytes / 1024;

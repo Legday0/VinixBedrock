@@ -97,6 +97,12 @@ public final class RgbGlyphMapper {
     private static final int KIND_UI_LIN_BOLD_120 = 47;
     private static final int KIND_UI_LIN_ICON_NORMAL = 48;
     private static final int KIND_UI_LIN_ICON_NORMAL_50 = 49;
+    private static final int KIND_MOB_TOOLTIP_NORMAL_94 = 50;
+    private static final int KIND_MOB_TOOLTIP_NORMAL_120 = 51;
+    private static final int KIND_MOB_TOOLTIP_BOLD_94 = 52;
+    private static final int KIND_MOB_TOOLTIP_BOLD_120 = 53;
+    private static final int KIND_MOB_TOOLTIP_ICON_NORMAL = 54;
+    private static final int KIND_MOB_TOOLTIP_ICON_NORMAL_50 = 55;
 
     // Hue-prioritized & gradient-smooth OKLab metric: decomposes chromaticity error into radial
     // (chroma) and tangential (hue) components, guards soft pastel gradients against oversaturation
@@ -1360,6 +1366,10 @@ public final class RgbGlyphMapper {
             kind = bold
                     ? (minSlots >= 120 ? KIND_SHADOW_BOLD_120 : KIND_SHADOW_BOLD_94)
                     : (minSlots >= 120 ? KIND_SHADOW_NORMAL_120 : KIND_SHADOW_NORMAL_94);
+        } else if (effMobUi && classicOnly) {
+            kind = bold
+                    ? (minSlots >= 120 ? KIND_MOB_TOOLTIP_BOLD_120 : KIND_MOB_TOOLTIP_BOLD_94)
+                    : (minSlots >= 120 ? KIND_MOB_TOOLTIP_NORMAL_120 : KIND_MOB_TOOLTIP_NORMAL_94);
         } else if (effUi && classicOnly) {
             kind = bold
                     ? (minSlots >= 120 ? KIND_TOOLTIP_BOLD_120 : KIND_TOOLTIP_BOLD_94)
@@ -1479,17 +1489,19 @@ public final class RgbGlyphMapper {
         int kind = switch (shadowMode) {
             case BLACK -> need50 ? KIND_ICON_BLACK_50 : KIND_ICON_BLACK;
             case TINTED -> need50 ? KIND_ICON_TINTED_50 : KIND_ICON_TINTED;
-            case NONE -> (effUi && classicOnly)
-                    ? (need50 ? KIND_TOOLTIP_ICON_NORMAL_50 : KIND_TOOLTIP_ICON_NORMAL)
-                    : (effMobUi
-                            ? (need50 ? KIND_MOB_UI_ICON_NORMAL_50 : KIND_MOB_UI_ICON_NORMAL)
-                            : (classicOnly
-                                    ? (need50 ? KIND_TOOLTIP_LIN_ICON_NORMAL_50 : KIND_TOOLTIP_LIN_ICON_NORMAL)
-                                    : (effUi
-                                            ? (need50 ? KIND_UI_ICON_NORMAL_50 : KIND_UI_ICON_NORMAL)
-                                            : (cleanUi
-                                                    ? (need50 ? KIND_UI_LIN_ICON_NORMAL_50 : KIND_UI_LIN_ICON_NORMAL)
-                                                    : (need50 ? KIND_ICON_NORMAL_50 : KIND_ICON_NORMAL)))));
+            case NONE -> (effMobUi && classicOnly)
+                    ? (need50 ? KIND_MOB_TOOLTIP_ICON_NORMAL_50 : KIND_MOB_TOOLTIP_ICON_NORMAL)
+                    : ((effUi && classicOnly)
+                            ? (need50 ? KIND_TOOLTIP_ICON_NORMAL_50 : KIND_TOOLTIP_ICON_NORMAL)
+                            : (effMobUi
+                                    ? (need50 ? KIND_MOB_UI_ICON_NORMAL_50 : KIND_MOB_UI_ICON_NORMAL)
+                                    : (classicOnly
+                                            ? (need50 ? KIND_TOOLTIP_LIN_ICON_NORMAL_50 : KIND_TOOLTIP_LIN_ICON_NORMAL)
+                                            : (effUi
+                                                    ? (need50 ? KIND_UI_ICON_NORMAL_50 : KIND_UI_ICON_NORMAL)
+                                                    : (cleanUi
+                                                            ? (need50 ? KIND_UI_LIN_ICON_NORMAL_50 : KIND_UI_LIN_ICON_NORMAL)
+                                                            : (need50 ? KIND_ICON_NORMAL_50 : KIND_ICON_NORMAL))))));
         };
         int key = (kind << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
         ResolvedMatch cached = MATCH_CACHE.get(key);
@@ -4413,9 +4425,10 @@ public final class RgbGlyphMapper {
                 if (r.deltaOklab() > maxPcDe) maxPcDe = r.deltaOklab();
             }
             boolean darkCollapse = r.deltaL() < -0.10f;
+            boolean linGray = !r.mobileUi() && r.linGrayCollapse();
             if (darkCollapse) darkCollapseCount++;
-            if (r.linGrayCollapse()) linGrayCount++;
-            if (r.deltaOklab() >= 0.10f || darkCollapse || r.linGrayCollapse()) failCount++;
+            if (linGray) linGrayCount++;
+            if (r.deltaOklab() >= 0.10f || darkCollapse || linGray) failCount++;
             else if (r.deltaOklab() >= 0.045f) warnCount++;
         }
         String status = failCount > 0 ? ("[FAIL: " + failCount + " COLOR ISSUE(S)]")
@@ -4431,8 +4444,9 @@ public final class RgbGlyphMapper {
         for (int i = 0; i < limit; i++) {
             LiveUiColorRecord r = all.get(i);
             boolean darkCollapse = r.deltaL() < -0.10f;
-            String tag = (r.deltaOklab() >= 0.10f || darkCollapse || r.linGrayCollapse())
-                    ? (r.linGrayCollapse() ? "[FAIL-LIN-GRAY]" : (darkCollapse ? "[FAIL-DARK]" : "[FAIL]"))
+            boolean linGray = !r.mobileUi() && r.linGrayCollapse();
+            String tag = (r.deltaOklab() >= 0.10f || darkCollapse || linGray)
+                    ? (linGray ? "[FAIL-LIN-GRAY]" : (darkCollapse ? "[FAIL-DARK]" : "[FAIL]"))
                     : (r.deltaOklab() >= 0.045f ? "[WARN]" : (r.deltaOklab() < 0.018f ? "[EXACT]" : "[OK]"));
             String kind = r.classicOnly() ? "LORE" : "2D-UI";
             sink.accept(String.format(java.util.Locale.ROOT,
@@ -4453,7 +4467,7 @@ public final class RgbGlyphMapper {
         }
         java.util.LinkedHashSet<Integer> drifting = new java.util.LinkedHashSet<>();
         for (LiveUiColorRecord r : LIVE_UI_AUDIT.values()) {
-            if (r.deltaOklab() >= threshold || r.deltaL() < -0.10f || r.linGrayCollapse()) {
+            if (r.deltaOklab() >= threshold || r.deltaL() < -0.10f || (!r.mobileUi() && r.linGrayCollapse())) {
                 int rgb = r.targetRgb() & 0xFFFFFF;
                 if (isCustomRgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)) {
                     drifting.add(rgb);
@@ -4941,13 +4955,6 @@ public final class RgbGlyphMapper {
 
     private static boolean isFullColorSpriteGlyph(char c) {
         return (c >= 0x9C00 && c <= 0x9CFF) || (c >= 0x8700 && c <= 0x8FFF) || (c >= 0x7C00 && c <= 0x7CFF);
-    }
-
-    private static float oklabDistance(int r1, int g1, int b1, int r2, int g2, int b2) {
-        float[] a = toOklab(r1, g1, b1);
-        float[] b = toOklab(r2, g2, b2);
-        float dL = b[0] - a[0], da = b[1] - a[1], db = b[2] - a[2];
-        return (float) Math.sqrt(dL * dL + da * da + db * db);
     }
 
     private static String formatAuditCp(int cp) {
