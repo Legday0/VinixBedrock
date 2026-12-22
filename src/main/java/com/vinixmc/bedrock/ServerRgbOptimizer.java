@@ -66,7 +66,9 @@ public final class ServerRgbOptimizer {
     private static final int MAX_TRACKED_COLORS = 4096;
     private static final int MAX_DYNAMIC_BASES = 18;
     private static final int GRADIENT_INTERPOLATION_STEPS = 9;
-    static final String DYNAMIC_PACK_FORMAT_HEADER = "# VinixBedrock Dynamic RGB v8.5.2-abshadow";
+    static final String DYNAMIC_PACK_FORMAT_HEADER = "# VinixBedrock Dynamic RGB v8.5.3-clamped-ui";
+    static final String CHEST24_FORMAT_HEADER = "# VinixBedrock Dynamic Chest24 v8.5.9";
+    static final String BASE_SHA_PREFIX = "# base=";
     private static final Pattern MANIFEST_VERSION_PATTERN = Pattern.compile("\\[\\s*8\\s*,\\s*[2345]\\s*,\\s*\\d+\\s*\\]");
 
     // Perceptual OKLab error threshold above which a server color benefits from a custom baked basis
@@ -104,6 +106,7 @@ public final class ServerRgbOptimizer {
     private final VinixBedrockPlugin plugin;
     private final ConcurrentHashMap<Integer, Integer> discoveredWeights = new ConcurrentHashMap<>(256);
     private final Set<Integer> runtimeLearnedColors = ConcurrentHashMap.newKeySet();
+    private final Set<Integer> observedChestTitleColors = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean initialScanCompleted = new AtomicBoolean(false);
     private final AtomicBoolean dirtyLearned = new AtomicBoolean(false);
@@ -112,6 +115,9 @@ public final class ServerRgbOptimizer {
     private volatile int lastScannedJars = 0;
     private volatile int lastDiscoveredCount = 0;
     private volatile int activeDynamicPalettes = 0;
+    private volatile int activeDynamicChest24Count = 0;
+    private volatile int stagedDynamicChest24Count = 0;
+    private volatile Set<Integer> stagedChest24Colors = Collections.emptySet();
     private volatile float meanUiDeltaOklab = 0.0f;
     private volatile float maxUiDeltaOklab = 0.0f;
     private volatile long lastScanDurationMs = 0L;
@@ -135,6 +141,14 @@ public final class ServerRgbOptimizer {
 
     public int getActiveDynamicPaletteCount() {
         return activeDynamicPalettes;
+    }
+
+    public int getActiveDynamicChest24Count() {
+        return activeDynamicChest24Count;
+    }
+
+    public int getStagedDynamicChest24Count() {
+        return stagedDynamicChest24Count;
     }
 
     public int getLastScannedFiles() {
@@ -162,27 +176,59 @@ public final class ServerRgbOptimizer {
     }
 
     /**
-     * Loads previously persisted dynamic palettes &amp; learned RGB colors synchronously on startup
-     * so already-baked Geyser packs match immediately from tick 1.
+     * Loads previously persisted dynamic palettes, dynamic Chest24 layers &amp; learned RGB colors
+     * synchronously on startup so already-baked Geyser packs match immediately from tick 1.
      */
     public void loadCachedStateOnStartup() {
         File dataDir = plugin.getGeneratedDataDir();
+        File optimizedPack = new File(dataDir, "VinixMC-optimized.mcpack");
+        String embSha = plugin.getEmbeddedPackSha256Hex();
+        boolean packSynced = optimizedPack.isFile() && plugin.isGeyserPackSyncedWith(optimizedPack);
+
         File dynamicPalFile = new File(dataDir, "dynamic_rgb_palette.txt");
         if (RgbGlyphMapper.getPcUiMode() != RgbGlyphMapper.PcUiMode.SAFE && dynamicPalFile.isFile()) {
             try {
                 List<String> lines = Files.readAllLines(dynamicPalFile.toPath(), StandardCharsets.UTF_8);
                 if (!lines.isEmpty() && DYNAMIC_PACK_FORMAT_HEADER.equals(lines.get(0).trim())) {
-                    int loaded = RgbGlyphMapper.loadDynamicPalettes(lines);
-                    this.activeDynamicPalettes = loaded;
+                    if (packSynced) {
+                        int loaded = RgbGlyphMapper.loadDynamicPalettes(lines);
+                        this.activeDynamicPalettes = loaded;
+                    }
                 } else {
-                    // Clean up legacy pre-v8.3 94-slot dynamic cache so new 120-slot symbol-safe pack takes effect immediately
                     Files.deleteIfExists(dynamicPalFile.toPath());
                     Files.deleteIfExists(new File(dataDir, "dynamic_rgb.sig").toPath());
-                    Files.deleteIfExists(new File(dataDir, "VinixMC-optimized.mcpack").toPath());
                 }
             } catch (IOException ignored) {
             }
         }
+
+        File dynChestFile = new File(dataDir, "dynamic_chest_24bit.txt");
+        if (dynChestFile.isFile()) {
+            try {
+                List<String> lines = Files.readAllLines(dynChestFile.toPath(), StandardCharsets.UTF_8);
+                if (isValidDynamicChest24Lines(lines, embSha)) {
+                    List<int[]> parsed = parseDynamicChest24Lines(lines);
+                    Set<Integer> stagedSet = new HashSet<>(parsed.size() * 2);
+                    for (int[] c : parsed) {
+                        stagedSet.add(((c[0] & 0xFF) << 16) | ((c[1] & 0xFF) << 8) | (c[2] & 0xFF));
+                    }
+                    this.stagedChest24Colors = Collections.unmodifiableSet(stagedSet);
+                    this.stagedDynamicChest24Count = parsed.size();
+                    if (packSynced) {
+                        BedrockChatPacketListener.setDynamicChest24BitColors(parsed);
+                        this.activeDynamicChest24Count = BedrockChatPacketListener.getActiveDynamicChest24Count();
+                    } else if (!parsed.isEmpty()) {
+                        this.packRestartRecommended = true;
+                    }
+                } else {
+                    Files.deleteIfExists(dynChestFile.toPath());
+                    Files.deleteIfExists(new File(dataDir, "dynamic_rgb.sig").toPath());
+                    Files.deleteIfExists(optimizedPack.toPath());
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
         File learnedFile = new File(dataDir, "learned_rgb.txt");
         if (learnedFile.isFile()) {
             try {
@@ -200,6 +246,123 @@ public final class ServerRgbOptimizer {
             } catch (Throwable ignored) {
             }
         }
+
+        File learnedChestFile = new File(dataDir, "learned_chest24.txt");
+        if (learnedChestFile.isFile()) {
+            try {
+                for (String line : Files.readAllLines(learnedChestFile.toPath(), StandardCharsets.UTF_8)) {
+                    String s = line.trim();
+                    if (s.length() == 6) {
+                        int rgb = Integer.parseInt(s, 16) & 0xFFFFFF;
+                        int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                        if (isEligibleDynamicChest24Color(r, g, b)) {
+                            observedChestTitleColors.add(rgb);
+                            discoveredWeights.merge(rgb, 32, Integer::sum);
+                        }
+                    }
+                }
+                this.lastDiscoveredCount = discoveredWeights.size();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static boolean isValidDynamicChest24Lines(List<String> lines, String expectedBaseSha) {
+        if (lines == null || lines.size() < 2) {
+            return false;
+        }
+        if (!CHEST24_FORMAT_HEADER.equals(lines.get(0).trim())) {
+            return false;
+        }
+        String baseLine = lines.get(1).trim();
+        if (!baseLine.startsWith(BASE_SHA_PREFIX)) {
+            return false;
+        }
+        return expectedBaseSha == null || expectedBaseSha.isEmpty()
+                || expectedBaseSha.equals(baseLine.substring(BASE_SHA_PREFIX.length()).trim());
+    }
+
+    private static List<int[]> parseDynamicChest24Lines(List<String> lines) {
+        List<int[]> out = new ArrayList<>();
+        for (int i = 2; i < lines.size() && out.size() < BedrockChatPacketListener.MAX_DYNAMIC_CHEST24; i++) {
+            String s = lines.get(i).trim();
+            if (s.isEmpty() || s.charAt(0) == '#') continue;
+            String[] p = s.split(",");
+            if (p.length != 3) continue;
+            try {
+                int r = Integer.parseInt(p[0].trim()) & 0xFF;
+                int g = Integer.parseInt(p[1].trim()) & 0xFF;
+                int b = Integer.parseInt(p[2].trim()) & 0xFF;
+                out.add(new int[]{ r, g, b });
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static boolean isEligibleDynamicChest24Color(int r, int g, int b) {
+        if (!RgbGlyphMapper.isCustomRgb(r, g, b)) return false;
+        int max = Math.max(r, Math.max(g, b));
+        int min = Math.min(r, Math.min(g, b));
+        if ((max - min) <= 18) return false; // skip near-neutral grays
+        return !BedrockChatPacketListener.isMatchedByBuiltinChest24(r, g, b);
+    }
+
+    /**
+     * Records a live Chest GUI title color observed on ANY server so it receives top priority
+     * for auto-generated 24-bit resize-immune {@code ui/chest_screen.json} layers ({@code chest_rgb_19..42}).
+     */
+    public void recordPriorityChestTitleColor(int r, int g, int b) {
+        if (!isEligibleDynamicChest24Color(r, g, b)) {
+            return;
+        }
+        int rgb = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+        boolean addedNew = observedChestTitleColors.add(rgb);
+        runtimeLearnedColors.add(rgb);
+        discoveredWeights.merge(rgb, 64, Integer::sum);
+        if (addedNew) {
+            dirtyLearned.set(true);
+        }
+    }
+
+    /**
+     * Returns {@code true} only if triggering a pack re-bake can actually improve coverage (either free
+     * dynamic PNG glyph slots exist for drifting Lore/UI colors, or an uncovered live Chest GUI title color
+     * is not yet staged in {@code dynamic_chest_24bit.txt}). Prevents pointless 6-second debug re-scans.
+     */
+    public boolean needsRebakeForDebug(
+            java.util.Collection<Integer> driftingUiColors,
+            java.util.Collection<Integer> uncoveredChestTitleColors
+    ) {
+        if (RgbGlyphMapper.getPcUiMode() == RgbGlyphMapper.PcUiMode.SAFE) {
+            return false;
+        }
+        if (driftingUiColors != null && !driftingUiColors.isEmpty()) {
+            boolean canReuseBakedBlackSlots = plugin.getHologramShadowMode() == VinixBedrockPlugin.HologramShadowMode.DUAL;
+            List<int[]> slotGroups = RgbGlyphMapper.collectAvailableDynamicSlotGroups(canReuseBakedBlackSlots, 2);
+            if (slotGroups.size() >= 2) {
+                return true;
+            }
+        }
+        if (uncoveredChestTitleColors != null && !uncoveredChestTitleColors.isEmpty()) {
+            Set<Integer> staged = this.stagedChest24Colors;
+            for (int rgb : uncoveredChestTitleColors) {
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                if (!isEligibleDynamicChest24Color(r, g, b)) continue;
+                boolean alreadyStaged = false;
+                for (int sc : staged) {
+                    int sr = (sc >> 16) & 0xFF, sg = (sc >> 8) & 0xFF, sb = sc & 0xFF;
+                    if (Math.abs(sr - r) <= 2 && Math.abs(sg - g) <= 2 && Math.abs(sb - b) <= 2) {
+                        alreadyStaged = true;
+                        break;
+                    }
+                }
+                if (!alreadyStaged) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -217,8 +380,23 @@ public final class ServerRgbOptimizer {
         }
     }
 
+    /**
+     * Records a drifting live Lore/2D-UI color detected by {@code /vinixbedrock debug} with high priority weight
+     * so {@link #triggerAsyncOptimization(boolean, Runnable)} prioritizes baking an exact clamped palette for it.
+     */
+    public void recordPriorityLiveColor(int r, int g, int b) {
+        if (!RgbGlyphMapper.isCustomRgb(r, g, b)) {
+            return;
+        }
+        int rgb = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+        runtimeLearnedColors.add(rgb);
+        discoveredWeights.merge(rgb, 24, Integer::sum);
+        dirtyLearned.set(true);
+    }
+
     public void flushLearnedColorsSync() {
-        if (!dirtyLearned.compareAndSet(true, false) || runtimeLearnedColors.isEmpty()) {
+        if (!dirtyLearned.compareAndSet(true, false)
+                || (runtimeLearnedColors.isEmpty() && observedChestTitleColors.isEmpty())) {
             return;
         }
         try {
@@ -226,13 +404,24 @@ public final class ServerRgbOptimizer {
             if (!dataDir.exists()) {
                 dataDir.mkdirs();
             }
-            List<Integer> sorted = new ArrayList<>(runtimeLearnedColors);
-            Collections.sort(sorted);
-            List<String> lines = new ArrayList<>(sorted.size());
-            for (int rgb : sorted) {
-                lines.add(String.format(Locale.ROOT, "%06X", rgb & 0xFFFFFF));
+            if (!runtimeLearnedColors.isEmpty()) {
+                List<Integer> sorted = new ArrayList<>(runtimeLearnedColors);
+                Collections.sort(sorted);
+                List<String> lines = new ArrayList<>(sorted.size());
+                for (int rgb : sorted) {
+                    lines.add(String.format(Locale.ROOT, "%06X", rgb & 0xFFFFFF));
+                }
+                Files.write(new File(dataDir, "learned_rgb.txt").toPath(), lines, StandardCharsets.UTF_8);
             }
-            Files.write(new File(dataDir, "learned_rgb.txt").toPath(), lines, StandardCharsets.UTF_8);
+            if (!observedChestTitleColors.isEmpty()) {
+                List<Integer> sorted = new ArrayList<>(observedChestTitleColors);
+                Collections.sort(sorted);
+                List<String> lines = new ArrayList<>(sorted.size());
+                for (int rgb : sorted) {
+                    lines.add(String.format(Locale.ROOT, "%06X", rgb & 0xFFFFFF));
+                }
+                Files.write(new File(dataDir, "learned_chest24.txt").toPath(), lines, StandardCharsets.UTF_8);
+            }
         } catch (IOException ignored) {
         }
     }
@@ -294,9 +483,10 @@ public final class ServerRgbOptimizer {
                 this.lastScanDurationMs = System.currentTimeMillis() - t0;
                 this.initialScanCompleted.set(true);
                 log.info(String.format(Locale.ROOT,
-                        "Auto-RGB Optimizer ready in %d ms (%d colors from %d configs & %d JARs | %d custom palettes | 2D-UI avg dE=%.4f, max=%.4f).",
+                        "Auto-RGB Optimizer ready in %d ms (%d colors from %d configs & %d JARs | %d dynPalettes, %d/%d dynChest24 | 2D-UI avg dE=%.4f, max=%.4f).",
                         lastScanDurationMs, lastDiscoveredCount, lastScannedFiles, lastScannedJars,
-                        activeDynamicPalettes, meanUiDeltaOklab, maxUiDeltaOklab
+                        activeDynamicPalettes, activeDynamicChest24Count, stagedDynamicChest24Count,
+                        meanUiDeltaOklab, maxUiDeltaOklab
                 ));
             } catch (Throwable t) {
                 log.warning("Auto-RGB Optimizer encountered an error: " + t.getMessage());
@@ -596,20 +786,192 @@ public final class ServerRgbOptimizer {
     }
 
     /**
-     * Identifies server RGB colors whose 2D-UI error exceeds {@link #BAKE_ERROR_THRESHOLD}, selects up to
-     * {@link #MAX_DYNAMIC_BASES} optimal basis colors (which multiplied by 25 Bedrock multipliers unlock up
-     * to 450 tailored shades for this specific server), and bakes alpha-padded inverse-smoothstep glyphs
-     * into a temporary copy of {@code VinixMC.mcpack} synced to local {@code Geyser-Spigot/packs/}.
+     * Selects up to {@link BedrockChatPacketListener#MAX_DYNAMIC_CHEST24} (24) distinct chromatic server RGB colors
+     * to bake as resize-immune 24-bit JSON UI layers ({@code chest_rgb_19..42}, markers {@code U+9BA3..U+9BBA})
+     * inside {@code ui/chest_screen.json} for ANY Minecraft server automatically.
      *
-     * <p>Note: When {@code hologram-shadow-mode: dual} is active (the default), the 1,488 codepoint slots
-     * reserved for legacy {@code BN/BB} baked black hologram palettes are completely unused at runtime and
-     * safely available as proportional 94-slot dynamic server bases (giving 15+ full server-custom bases
-     * with zero extra PNG pages!). Plus remaining unused proportional slots in existing pages.</p>
+     * <p>Priority Tier 1: live-observed Chest GUI titles opened on this server ({@code observedChestTitleColors}).
+     * Priority Tier 2: highest-weight distinct chromatic colors discovered across all plugin configs &amp; JARs.</p>
+     */
+    static List<int[]> selectDynamicChest24Colors(Set<Integer> priorityChestTitles, Map<Integer, Integer> weights) {
+        int limit = BedrockChatPacketListener.MAX_DYNAMIC_CHEST24;
+        List<int[]> chosen = new ArrayList<>(limit);
+
+        // Tier 1: Live-observed Chest GUI title colors (tight +-2 dedup so every opened GUI gets exact dE=0.000)
+        if (priorityChestTitles != null && !priorityChestTitles.isEmpty()) {
+            List<Integer> tier1 = new ArrayList<>(priorityChestTitles);
+            tier1.sort((a, b) -> {
+                int cmp = Integer.compare(weights.getOrDefault(b, 0), weights.getOrDefault(a, 0));
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+            for (int rgb : tier1) {
+                if (chosen.size() >= limit) break;
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                if (!isEligibleDynamicChest24Color(r, g, b)) continue;
+                boolean dup = false;
+                for (int[] ex : chosen) {
+                    if (Math.abs(ex[0] - r) <= 2 && Math.abs(ex[1] - g) <= 2 && Math.abs(ex[2] - b) <= 2) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    chosen.add(new int[]{ r, g, b });
+                }
+            }
+        }
+
+        // Tier 2: Top server config/JAR chromatic colors (perceptual OKLab dedup so 24 slots cover 24 distinct hues)
+        if (chosen.size() < limit && weights != null && !weights.isEmpty()) {
+            List<Map.Entry<Integer, Integer>> tier2 = new ArrayList<>(weights.entrySet());
+            tier2.sort((a, b) -> {
+                int cmp = Integer.compare(b.getValue(), a.getValue());
+                return cmp != 0 ? cmp : Integer.compare(a.getKey(), b.getKey());
+            });
+            for (Map.Entry<Integer, Integer> e : tier2) {
+                if (chosen.size() >= limit) break;
+                int rgb = e.getKey();
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                if (!isEligibleDynamicChest24Color(r, g, b)) continue;
+                boolean nearDup = false;
+                for (int[] ex : chosen) {
+                    if ((Math.abs(ex[0] - r) <= 6 && Math.abs(ex[1] - g) <= 6 && Math.abs(ex[2] - b) <= 6)
+                            || RgbGlyphMapper.oklabDistance(ex[0], ex[1], ex[2], r, g, b) < 0.030f) {
+                        nearDup = true;
+                        break;
+                    }
+                }
+                if (!nearDup) {
+                    chosen.add(new int[]{ r, g, b });
+                }
+            }
+        }
+        return chosen;
+    }
+
+    /**
+     * Generates a complete, valid Bedrock JSON UI {@code ui/chest_screen.json} containing the 19 built-in
+     * plus up to 24 dynamically discovered server-specific 24-bit Chest GUI title color layers.
+     */
+    static String buildChestScreenJson(List<int[]> dynamicChest24Rgb) {
+        int[][] builtin = BedrockChatPacketListener.getBuiltinChest24BitColors();
+        int dynCount = dynamicChest24Rgb != null
+                ? Math.min(BedrockChatPacketListener.MAX_DYNAMIC_CHEST24, dynamicChest24Rgb.size())
+                : 0;
+        int[][] all = new int[builtin.length + dynCount][4];
+        System.arraycopy(builtin, 0, all, 0, builtin.length);
+        for (int i = 0; i < dynCount; i++) {
+            int[] rgb = dynamicChest24Rgb.get(i);
+            all[builtin.length + i] = new int[]{
+                    BedrockChatPacketListener.DYNAMIC_CHEST24_MARKER_START + i,
+                    rgb[0] & 0xFF, rgb[1] & 0xFF, rgb[2] & 0xFF
+            };
+        }
+
+        StringBuilder stripExpr = new StringBuilder("#chest_title_raw");
+        for (int[] c : all) {
+            stripExpr.append(String.format(Locale.ROOT, " - '\\u%04x'", c[0]));
+        }
+        String stripStr = stripExpr.toString();
+
+        StringBuilder sb = new StringBuilder(16384 + dynCount * 768);
+        sb.append("{\n");
+        sb.append("  \"namespace\": \"chest\",\n\n");
+        sb.append("  \"chest_label\": {\n");
+        sb.append("    \"type\": \"panel\",\n");
+        sb.append("    \"size\": [ \"90%\", 10 ],\n");
+        sb.append("    \"controls\": [\n");
+        sb.append("      {\n");
+        sb.append("        \"chest_title_wrap\": {\n");
+        sb.append("          \"type\": \"panel\",\n");
+        sb.append("          \"anchor_from\": \"top_left\",\n");
+        sb.append("          \"anchor_to\": \"top_left\",\n");
+        sb.append("          \"offset\": [ 0, 0 ],\n");
+        sb.append("          \"size\": [ \"100%\", \"100%\" ],\n");
+        sb.append("          \"property_bag\": {\n");
+        sb.append("            \"#chest_title_raw\": \"$container_title\"\n");
+        sb.append("          },\n");
+        sb.append("          \"controls\": [\n");
+        sb.append("            {\n");
+        sb.append("              \"chest_title_default\": {\n");
+        sb.append("                \"type\": \"label\",\n");
+        sb.append("                \"anchor_from\": \"top_left\",\n");
+        sb.append("                \"anchor_to\": \"top_left\",\n");
+        sb.append("                \"offset\": [ 0, 0 ],\n");
+        sb.append("                \"size\": [ \"100%\", \"default\" ],\n");
+        sb.append("                \"max_size\": [ \"100%\", \"default\" ],\n");
+        sb.append("                \"font_type\": \"default\",\n");
+        sb.append("                \"backup_font_type\": \"default\",\n");
+        sb.append("                \"shadow\": false,\n");
+        sb.append("                \"color\": [ 0.25, 0.25, 0.25 ],\n");
+        sb.append("                \"text\": \"$container_title\",\n");
+        sb.append("                \"bindings\": [\n");
+        sb.append("                  {\n");
+        sb.append("                    \"binding_type\": \"view\",\n");
+        sb.append("                    \"source_control_name\": \"chest_title_wrap\",\n");
+        sb.append("                    \"source_property_name\": \"((").append(stripStr).append(") = #chest_title_raw)\",\n");
+        sb.append("                    \"target_property_name\": \"#visible\"\n");
+        sb.append("                  }\n");
+        sb.append("                ]\n");
+        sb.append("              }\n");
+        sb.append("            }");
+
+        for (int i = 0; i < all.length; i++) {
+            int[] c = all[i];
+            sb.append(",\n            {\n");
+            sb.append("              \"chest_rgb_").append(i).append("\": {\n");
+            sb.append("                \"type\": \"label\",\n");
+            sb.append("                \"anchor_from\": \"top_left\",\n");
+            sb.append("                \"anchor_to\": \"top_left\",\n");
+            sb.append("                \"offset\": [ 0, 0 ],\n");
+            sb.append("                \"size\": [ \"100%\", \"default\" ],\n");
+            sb.append("                \"max_size\": [ \"100%\", \"default\" ],\n");
+            sb.append("                \"font_type\": \"default\",\n");
+            sb.append("                \"backup_font_type\": \"default\",\n");
+            sb.append("                \"shadow\": false,\n");
+            sb.append("                \"localize\": false,\n");
+            sb.append(String.format(Locale.ROOT, "                \"color\": [ %.4f, %.4f, %.4f ],\n",
+                    c[1] / 255.0, c[2] / 255.0, c[3] / 255.0));
+            sb.append("                \"text\": \"#chest_title_clean\",\n");
+            sb.append("                \"bindings\": [\n");
+            sb.append("                  {\n");
+            sb.append("                    \"binding_type\": \"view\",\n");
+            sb.append("                    \"source_control_name\": \"chest_title_wrap\",\n");
+            sb.append(String.format(Locale.ROOT, "                    \"source_property_name\": \"(not ((#chest_title_raw - '\\u%04x') = #chest_title_raw))\",\n", c[0]));
+            sb.append("                    \"target_property_name\": \"#visible\"\n");
+            sb.append("                  },\n");
+            sb.append("                  {\n");
+            sb.append("                    \"binding_type\": \"view\",\n");
+            sb.append("                    \"source_control_name\": \"chest_title_wrap\",\n");
+            sb.append("                    \"source_property_name\": \"(").append(stripStr).append(")\",\n");
+            sb.append("                    \"target_property_name\": \"#chest_title_clean\"\n");
+            sb.append("                  }\n");
+            sb.append("                ]\n");
+            sb.append("              }\n");
+            sb.append("            }");
+        }
+
+        sb.append("\n          ]\n");
+        sb.append("        }\n");
+        sb.append("      }\n");
+        sb.append("    ]\n");
+        sb.append("  }\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    /**
+     * Automatically selects server-specific 24-bit Chest GUI title colors (up to 24 dynamic layers in
+     * {@code ui/chest_screen.json}) plus any available proportional PNG basis palettes, and stages a
+     * tailored {@code plugins/VinixBedrock/data/VinixMC-optimized.mcpack} promoted safely on next restart.
      */
     private void bakeDynamicServerPalettesIfNeeded(
             File pluginsDir, File dataDir, Map<Integer, Integer> weights, boolean forceBake, Logger log
     ) {
-        // Select candidate server colors that actually have noticeable 2D UI perceptual error
+        // 1. Dynamic 24-bit Chest GUI title layers (works on ANY server even when proportional PNG pages are full!)
+        List<int[]> chosenChest24 = selectDynamicChest24Colors(observedChestTitleColors, weights);
+
+        // 2. Optional dynamic proportional 120-slot PNG pairs (if unused symbol-safe slots remain)
         List<int[]> candidates = new ArrayList<>();
         for (Map.Entry<Integer, Integer> e : weights.entrySet()) {
             int rgb = e.getKey();
@@ -619,58 +981,68 @@ public final class ServerRgbOptimizer {
                 candidates.add(new int[]{r, g, b, e.getValue()});
             }
         }
-
-        if (candidates.isEmpty() && !forceBake) {
-            return;
-        }
-
-        // Available dynamic proportional 120-slot groups (strictly symbol-safe, excluding U+2000..U+27FF & U+2B00..U+2BFF).
-        // Each server-custom basis receives a matched 120-slot UN (Normal) + 120-slot UB (Bold) pair (240 slots total)
-        // so Normal ASCII, Bold titles/ranks, and Small Caps always render the 100% identical RGB shade!
         boolean canReuseBakedBlackSlots = plugin.getHologramShadowMode() == VinixBedrockPlugin.HologramShadowMode.DUAL;
-        List<int[]> slotGroups = RgbGlyphMapper.collectAvailableDynamicSlotGroups(canReuseBakedBlackSlots, MAX_DYNAMIC_BASES * 2);
+        List<int[]> slotGroups = candidates.isEmpty()
+                ? Collections.emptyList()
+                : RgbGlyphMapper.collectAvailableDynamicSlotGroups(canReuseBakedBlackSlots, MAX_DYNAMIC_BASES * 2);
         int maxPairBases = slotGroups.size() / 2;
-        if (maxPairBases <= 0 || candidates.isEmpty()) {
-            // Clean up any legacy CJK-baked dynamic pack so Geyser syncs the clean proportional embedded pack!
+        List<int[]> chosenBases = (maxPairBases > 0 && !candidates.isEmpty())
+                ? RgbGlyphMapper.selectOptimalServerUiBases(candidates, maxPairBases)
+                : Collections.emptyList();
+        int pairCount = Math.min(chosenBases.size(), maxPairBases);
+
+        if (pairCount <= 0 && chosenChest24.isEmpty()) {
             try {
                 Files.deleteIfExists(new File(dataDir, "VinixMC-optimized.mcpack").toPath());
                 Files.deleteIfExists(new File(dataDir, "dynamic_rgb_palette.txt").toPath());
+                Files.deleteIfExists(new File(dataDir, "dynamic_chest_24bit.txt").toPath());
                 Files.deleteIfExists(new File(dataDir, "dynamic_rgb.sig").toPath());
             } catch (IOException ignored) {
             }
+            this.stagedDynamicChest24Count = 0;
+            this.stagedChest24Colors = Collections.emptySet();
             return;
         }
 
-        // Greedy weighted k-medoids / multiplier-aware basis selection for THIS server's exact colors
-        List<int[]> chosenBases = RgbGlyphMapper.selectOptimalServerUiBases(candidates, maxPairBases);
-        if (chosenBases.isEmpty()) {
-            return;
+        String embSha = plugin.getEmbeddedPackSha256Hex();
+        StringBuilder sigBuilder = new StringBuilder("v8.5.9-univ-chest24|").append(embSha).append('|');
+
+        List<String> dynamicPaletteLines = new ArrayList<>(pairCount * 2 + 2);
+        if (pairCount > 0) {
+            dynamicPaletteLines.add(DYNAMIC_PACK_FORMAT_HEADER);
+            for (int i = 0; i < pairCount; i++) {
+                int[] base = chosenBases.get(i);
+                int[] unSlots = slotGroups.get(i * 2);
+                int[] ubSlots = slotGroups.get(i * 2 + 1);
+                sigBuilder.append(base[0]).append(',').append(base[1]).append(',').append(base[2]).append('|');
+
+                StringBuilder unHexes = new StringBuilder(unSlots.length * 5);
+                for (int s = 0; s < unSlots.length; s++) {
+                    if (s > 0) unHexes.append(';');
+                    unHexes.append(String.format(Locale.ROOT, "%04X", unSlots[s]));
+                }
+                dynamicPaletteLines.add("UN," + base[0] + "," + base[1] + "," + base[2] + "," + unHexes);
+
+                StringBuilder ubHexes = new StringBuilder(ubSlots.length * 5);
+                for (int s = 0; s < ubSlots.length; s++) {
+                    if (s > 0) ubHexes.append(';');
+                    ubHexes.append(String.format(Locale.ROOT, "%04X", ubSlots[s]));
+                }
+                dynamicPaletteLines.add("UB," + base[0] + "," + base[1] + "," + base[2] + "," + ubHexes);
+            }
         }
 
-        // Build deterministic signature of chosen bases so we never rewrite VinixMC.mcpack if already up to date!
-        StringBuilder sigBuilder = new StringBuilder("v8.4.2-bleed-nocjk-ui|");
-        List<String> dynamicPaletteLines = new ArrayList<>(chosenBases.size() * 2 + 2);
-        dynamicPaletteLines.add(DYNAMIC_PACK_FORMAT_HEADER);
-        int pairCount = Math.min(chosenBases.size(), maxPairBases);
-        for (int i = 0; i < pairCount; i++) {
-            int[] base = chosenBases.get(i);
-            int[] unSlots = slotGroups.get(i * 2);
-            int[] ubSlots = slotGroups.get(i * 2 + 1);
-            sigBuilder.append(base[0]).append(',').append(base[1]).append(',').append(base[2]).append('|');
-
-            StringBuilder unHexes = new StringBuilder(unSlots.length * 5);
-            for (int s = 0; s < unSlots.length; s++) {
-                if (s > 0) unHexes.append(';');
-                unHexes.append(String.format(Locale.ROOT, "%04X", unSlots[s]));
+        sigBuilder.append("CHEST24|");
+        List<String> dynamicChestLines = new ArrayList<>(chosenChest24.size() + 2);
+        Set<Integer> nextStagedChestSet = new HashSet<>(chosenChest24.size() * 2);
+        if (!chosenChest24.isEmpty()) {
+            dynamicChestLines.add(CHEST24_FORMAT_HEADER);
+            dynamicChestLines.add(BASE_SHA_PREFIX + embSha);
+            for (int[] rgb : chosenChest24) {
+                sigBuilder.append(rgb[0]).append(',').append(rgb[1]).append(',').append(rgb[2]).append('|');
+                dynamicChestLines.add(rgb[0] + "," + rgb[1] + "," + rgb[2]);
+                nextStagedChestSet.add(((rgb[0] & 0xFF) << 16) | ((rgb[1] & 0xFF) << 8) | (rgb[2] & 0xFF));
             }
-            dynamicPaletteLines.add("UN," + base[0] + "," + base[1] + "," + base[2] + "," + unHexes);
-
-            StringBuilder ubHexes = new StringBuilder(ubSlots.length * 5);
-            for (int s = 0; s < ubSlots.length; s++) {
-                if (s > 0) ubHexes.append(';');
-                ubHexes.append(String.format(Locale.ROOT, "%04X", ubSlots[s]));
-            }
-            dynamicPaletteLines.add("UB," + base[0] + "," + base[1] + "," + base[2] + "," + ubHexes);
         }
 
         if (!dataDir.exists()) {
@@ -678,18 +1050,30 @@ public final class ServerRgbOptimizer {
         }
         File sigFile = new File(dataDir, "dynamic_rgb.sig");
         File dynPalFile = new File(dataDir, "dynamic_rgb_palette.txt");
+        File dynChestFile = new File(dataDir, "dynamic_chest_24bit.txt");
         File cachedPackFile = new File(dataDir, "VinixMC-optimized.mcpack");
         String newSig = sha256Hex(sigBuilder.toString().getBytes(StandardCharsets.UTF_8));
 
-        if (!forceBake && sigFile.isFile() && dynPalFile.isFile() && cachedPackFile.isFile()) {
+        boolean requiredFilesPresent = sigFile.isFile() && cachedPackFile.isFile()
+                && (pairCount == 0 || dynPalFile.isFile())
+                && (chosenChest24.isEmpty() || dynChestFile.isFile());
+
+        if (!forceBake && requiredFilesPresent) {
             try {
                 String oldSig = Files.readString(sigFile.toPath(), StandardCharsets.UTF_8).trim();
                 if (newSig.equals(oldSig)) {
+                    this.stagedDynamicChest24Count = chosenChest24.size();
+                    this.stagedChest24Colors = Collections.unmodifiableSet(nextStagedChestSet);
                     // NEVER overwrite Geyser-Spigot/packs/VinixMC.mcpack while Geyser is live!
-                    // Geyser caches the pack's SHA-256 & byte length at boot and streams chunks from disk;
-                    // modifying the live file causes SHA-256 checksum rejection on every Bedrock join!
                     if (plugin.isGeyserPackSyncedWith(cachedPackFile)) {
-                        this.activeDynamicPalettes = RgbGlyphMapper.loadDynamicPalettes(dynamicPaletteLines);
+                        if (pairCount > 0) {
+                            this.activeDynamicPalettes = RgbGlyphMapper.loadDynamicPalettes(dynamicPaletteLines);
+                        }
+                        if (!chosenChest24.isEmpty()) {
+                            BedrockChatPacketListener.setDynamicChest24BitColors(chosenChest24);
+                            this.activeDynamicChest24Count = BedrockChatPacketListener.getActiveDynamicChest24Count();
+                        }
+                        this.packRestartRecommended = false;
                     } else {
                         this.packRestartRecommended = true;
                     }
@@ -699,33 +1083,50 @@ public final class ServerRgbOptimizer {
             }
         }
 
-        // Bake the custom server glyphs into plugins/VinixBedrock/data/VinixMC-optimized.mcpack
-        // (streamed 1 sheet at a time, < 16MB RAM).
+        // Bake the custom server pack into plugins/VinixBedrock/data/VinixMC-optimized.mcpack.
         // CRITICAL: NEVER overwrite Geyser-Spigot/packs/VinixMC.mcpack while Geyser is already running!
-        // Geyser holds the startup SHA-256 in memory and streams chunks from disk — overwriting the live
-        // file breaks SHA-256 verification and makes Bedrock reject the entire pack on every join!
-        // Instead, stage VinixMC-optimized.mcpack in data/; onDisable() and next onLoad() (before Geyser
-        // boots) safely promote it into Geyser-Spigot/packs/VinixMC.mcpack.
+        // onDisable() and next onLoad() (before Geyser boots) safely promote it with zero SHA-256 mismatch.
         try {
-            bakePackArchive(cachedPackFile.toPath(), dynamicPaletteLines);
-            Files.write(dynPalFile.toPath(), dynamicPaletteLines, StandardCharsets.UTF_8);
+            bakePackArchive(cachedPackFile.toPath(), dynamicPaletteLines, chosenChest24, newSig);
+            if (pairCount > 0) {
+                Files.write(dynPalFile.toPath(), dynamicPaletteLines, StandardCharsets.UTF_8);
+            } else {
+                Files.deleteIfExists(dynPalFile.toPath());
+            }
+            if (!chosenChest24.isEmpty()) {
+                Files.write(dynChestFile.toPath(), dynamicChestLines, StandardCharsets.UTF_8);
+            } else {
+                Files.deleteIfExists(dynChestFile.toPath());
+            }
             Files.writeString(sigFile.toPath(), newSig, StandardCharsets.UTF_8);
+            this.stagedDynamicChest24Count = chosenChest24.size();
+            this.stagedChest24Colors = Collections.unmodifiableSet(nextStagedChestSet);
+
             if (plugin.isGeyserPackSyncedWith(cachedPackFile)) {
-                this.activeDynamicPalettes = RgbGlyphMapper.loadDynamicPalettes(dynamicPaletteLines);
+                if (pairCount > 0) {
+                    this.activeDynamicPalettes = RgbGlyphMapper.loadDynamicPalettes(dynamicPaletteLines);
+                }
+                if (!chosenChest24.isEmpty()) {
+                    BedrockChatPacketListener.setDynamicChest24BitColors(chosenChest24);
+                    this.activeDynamicChest24Count = BedrockChatPacketListener.getActiveDynamicChest24Count();
+                }
+                this.packRestartRecommended = false;
             } else {
                 this.packRestartRecommended = true;
-                log.info("Staged " + (pairCount * 2) + " server-specific exact RGB palettes (" + pairCount
-                        + " Normal+Bold 120-slot pairs) in plugins/VinixBedrock/data/VinixMC-optimized.mcpack. "
-                        + "Keeping Geyser's live pack untouched until next restart (zero SHA-256 mismatch!).");
+                log.info("Staged server-tailored pack (" + chosenChest24.size() + " dynamic 24-bit Chest GUI colors"
+                        + (pairCount > 0 ? ", " + (pairCount * 2) + " RGB glyph palettes" : "")
+                        + ") in plugins/VinixBedrock/data/VinixMC-optimized.mcpack. "
+                        + "Will activate cleanly on next server restart (zero live SHA-256 mismatch).");
             }
         } catch (Throwable t) {
             log.warning("Failed to bake custom server RGB pack: " + t.getMessage());
         }
     }
 
-    private void bakePackArchive(Path targetOut, List<String> dynamicLines) throws IOException {
+    private void bakePackArchive(
+            Path targetOut, List<String> dynamicLines, List<int[]> dynamicChest24, String sigHash
+    ) throws IOException {
         ImageIO.setUseCache(false);
-        // Copy embedded base VinixMC.mcpack to a temporary file so ZipFile can random-access it safely
         Path tempBase = targetOut.resolveSibling("VinixMC-base.tmp");
         Path tempOut = targetOut.resolveSibling("VinixMC-baked.tmp");
         try (InputStream in = VinixBedrockPlugin.class.getResourceAsStream("/VinixMC.mcpack")) {
@@ -739,42 +1140,54 @@ public final class ServerRgbOptimizer {
         }
         Map<Integer, List<CellPaint>> paintsByPage = new HashMap<>();
 
-        for (String line : dynamicLines) {
-            if (line.isEmpty() || line.charAt(0) == '#') continue;
-            String[] parts = line.split(",", 5);
-            if (parts.length != 5) continue;
-            boolean isBold = parts[0].equals("UB");
-            int r = Integer.parseInt(parts[1].trim());
-            int g = Integer.parseInt(parts[2].trim());
-            int b = Integer.parseInt(parts[3].trim());
-            int pr = RgbGlyphMapper.inverseSmoothstepByte(r);
-            int pg = RgbGlyphMapper.inverseSmoothstepByte(g);
-            int pb = RgbGlyphMapper.inverseSmoothstepByte(b);
-            int opaqueArgb = (0xFF << 24) | (pr << 16) | (pg << 8) | pb;
-            int transArgb = (pr << 16) | (pg << 8) | pb;
-            String[] hexes = parts[4].trim().split(";");
-            for (int s = 0; s < hexes.length; s++) {
-                int cp = Integer.parseInt(hexes[s], 16);
-                paintsByPage.computeIfAbsent(cp >>> 8, k -> new ArrayList<>())
-                        .add(new CellPaint(isBold, s, cp & 0xFF, opaqueArgb, transArgb));
+        if (dynamicLines != null) {
+            for (String line : dynamicLines) {
+                if (line.isEmpty() || line.charAt(0) == '#') continue;
+                String[] parts = line.split(",", 5);
+                if (parts.length != 5) continue;
+                boolean isBold = parts[0].equals("UB");
+                int r = Integer.parseInt(parts[1].trim());
+                int g = Integer.parseInt(parts[2].trim());
+                int b = Integer.parseInt(parts[3].trim());
+                int[] rawRgb = RgbGlyphMapper.inverseSmoothstepRgb(r, g, b);
+                int pr = rawRgb[0];
+                int pg = rawRgb[1];
+                int pb = rawRgb[2];
+                int opaqueArgb = (0xFF << 24) | (pr << 16) | (pg << 8) | pb;
+                int transArgb = (pr << 16) | (pg << 8) | pb;
+                String[] hexes = parts[4].trim().split(";");
+                for (int s = 0; s < hexes.length; s++) {
+                    int cp = Integer.parseInt(hexes[s], 16);
+                    paintsByPage.computeIfAbsent(cp >>> 8, k -> new ArrayList<>())
+                            .add(new CellPaint(isBold, s, cp & 0xFF, opaqueArgb, transArgb));
+                }
             }
         }
 
-        int[] normalTemplateCps = RgbGlyphMapper.getNormalTemplateCodepoints();
-        int[] boldTemplateCps = RgbGlyphMapper.getBoldTemplateCodepoints();
-        boolean[][][] normalMasks = new boolean[120][64][64];
-        boolean[][][] boldMasks = new boolean[120][64][64];
+        byte[] dynamicChestScreenBytes = (dynamicChest24 != null && !dynamicChest24.isEmpty())
+                ? buildChestScreenJson(dynamicChest24).getBytes(StandardCharsets.UTF_8)
+                : null;
+
+        boolean[][][] normalMasks = null;
+        boolean[][][] boldMasks = null;
 
         try (ZipFile zf = new ZipFile(tempBase.toFile());
              ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(tempOut), 65536))) {
-            zos.setLevel(9);
+            zos.setLevel(6);
 
-            extractTemplateMasks(zf, normalTemplateCps, normalMasks);
-            extractTemplateMasks(zf, boldTemplateCps, boldMasks);
+            if (!paintsByPage.isEmpty()) {
+                int[] normalTemplateCps = RgbGlyphMapper.getNormalTemplateCodepoints();
+                int[] boldTemplateCps = RgbGlyphMapper.getBoldTemplateCodepoints();
+                normalMasks = new boolean[120][64][64];
+                boldMasks = new boolean[120][64][64];
+                extractTemplateMasks(zf, normalTemplateCps, normalMasks);
+                extractTemplateMasks(zf, boldTemplateCps, boldMasks);
+            }
 
-            // Bump patch version hash in manifest.json so Bedrock clients re-cache updated server pack cleanly
-            int versionPatch = Math.abs(dynamicLines.hashCode() % 900) + 100;
+            // Bump patch version hash deterministically in manifest.json so Bedrock clients re-cache updated pack cleanly
+            int versionPatch = Math.abs(sigHash.hashCode() % 900) + 100;
             Set<Integer> paintedExistingPages = new HashSet<>();
+            boolean wroteChestScreen = false;
 
             Enumeration<? extends ZipEntry> en = zf.entries();
             while (en.hasMoreElements()) {
@@ -790,7 +1203,10 @@ public final class ServerRgbOptimizer {
                             .matcher(new String(bytes, StandardCharsets.UTF_8))
                             .replaceAll("[8, 5, " + versionPatch + "]");
                     bytes = m.getBytes(StandardCharsets.UTF_8);
-                } else if (name.startsWith("font/glyph_") && name.endsWith(".png") && name.length() == 17) {
+                } else if ("ui/chest_screen.json".equals(name) && dynamicChestScreenBytes != null) {
+                    bytes = dynamicChestScreenBytes;
+                    wroteChestScreen = true;
+                } else if (!paintsByPage.isEmpty() && name.startsWith("font/glyph_") && name.endsWith(".png") && name.length() == 17) {
                     int page = Integer.parseInt(name.substring(11, 13), 16);
                     List<CellPaint> paints = paintsByPage.get(page);
                     if (paints != null && !paints.isEmpty()) {
@@ -822,31 +1238,39 @@ public final class ServerRgbOptimizer {
                 zos.closeEntry();
             }
 
-            // Emit fresh 1024x1024 glyph sheets for dynamic pages not yet present in the base pack (e.g. 4B..4D)
-            for (Map.Entry<Integer, List<CellPaint>> pe : paintsByPage.entrySet()) {
-                int page = pe.getKey();
-                if (paintedExistingPages.contains(page)) continue;
-                List<CellPaint> paints = pe.getValue();
-                if (paints == null || paints.isEmpty()) continue;
-                int w = 1024, cell = 64;
-                int[] pixels = new int[w * w];
-                for (CellPaint cp : paints) {
-                    boolean[][] mask = cp.bold ? boldMasks[cp.maskSlot] : normalMasks[cp.maskSlot];
-                    int gx = (cp.cellIdx & 0x0F) * cell;
-                    int gy = (cp.cellIdx >> 4) * cell;
-                    for (int y = 0; y < 64; y++) {
-                        int rowOff = (gy + y) * w + gx;
-                        boolean[] mRow = mask[y];
-                        for (int x = 0; x < 64; x++) {
-                            pixels[rowOff + x] = mRow[x] ? cp.opaqueArgb : cp.transArgb;
+            if (dynamicChestScreenBytes != null && !wroteChestScreen) {
+                zos.putNextEntry(new ZipEntry("ui/chest_screen.json"));
+                zos.write(dynamicChestScreenBytes);
+                zos.closeEntry();
+            }
+
+            // Emit fresh 1024x1024 glyph sheets for dynamic pages not yet present in the base pack
+            if (!paintsByPage.isEmpty()) {
+                for (Map.Entry<Integer, List<CellPaint>> pe : paintsByPage.entrySet()) {
+                    int page = pe.getKey();
+                    if (paintedExistingPages.contains(page)) continue;
+                    List<CellPaint> paints = pe.getValue();
+                    if (paints == null || paints.isEmpty()) continue;
+                    int w = 1024, cell = 64;
+                    int[] pixels = new int[w * w];
+                    for (CellPaint cp : paints) {
+                        boolean[][] mask = cp.bold ? boldMasks[cp.maskSlot] : normalMasks[cp.maskSlot];
+                        int gx = (cp.cellIdx & 0x0F) * cell;
+                        int gy = (cp.cellIdx >> 4) * cell;
+                        for (int y = 0; y < 64; y++) {
+                            int rowOff = (gy + y) * w + gx;
+                            boolean[] mRow = mask[y];
+                            for (int x = 0; x < 64; x++) {
+                                pixels[rowOff + x] = mRow[x] ? cp.opaqueArgb : cp.transArgb;
+                            }
                         }
                     }
+                    byte[] pngBytes = encodeRgbaPngFast(pixels, w, w);
+                    String entryName = String.format(Locale.ROOT, "font/glyph_%02X.png", page);
+                    zos.putNextEntry(new ZipEntry(entryName));
+                    zos.write(pngBytes);
+                    zos.closeEntry();
                 }
-                byte[] pngBytes = encodeRgbaPngFast(pixels, w, w);
-                String entryName = String.format(Locale.ROOT, "font/glyph_%02X.png", page);
-                zos.putNextEntry(new ZipEntry(entryName));
-                zos.write(pngBytes);
-                zos.closeEntry();
             }
         } finally {
             Files.deleteIfExists(tempBase);

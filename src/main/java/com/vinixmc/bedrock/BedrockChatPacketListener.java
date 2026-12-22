@@ -136,7 +136,7 @@ public final class BedrockChatPacketListener implements PacketListener {
     private static final int SCAN_SHADOW_TINTED = 1 << 3;
     private static final int SCAN_SHADOW_NONE = 1 << 4;
 
-    private record BedrockSession(boolean bedrock, boolean mobileDevice) {
+    private record BedrockSession(boolean bedrock, boolean mobileDevice, boolean nativeArabicRtl) {
     }
 
     private record OpenWindowState(int windowId, int topSlots) {
@@ -185,7 +185,7 @@ public final class BedrockChatPacketListener implements PacketListener {
         }
     }
 
-    private static final BedrockSession JAVA_SESSION = new BedrockSession(false, false);
+    private static final BedrockSession JAVA_SESSION = new BedrockSession(false, false, false);
 
     private final VinixBedrockPlugin plugin;
     private final GeyserDebugShadowBridge geyserShadowBridge;
@@ -196,6 +196,12 @@ public final class BedrockChatPacketListener implements PacketListener {
     private final Map<UUID, OpenWindowState> playerOpenWindow = new ConcurrentHashMap<>();
     private final Map<UUID, Set<String>> playerScoreboardTeams = new ConcurrentHashMap<>();
     private final Map<UUID, Set<String>> playerScoreboardEntries = new ConcurrentHashMap<>();
+    private record CapturedGuiLoreEntry(String label, boolean chestTitle, boolean chest24Bit, java.util.Set<Integer> rgbColors) {
+    }
+
+    private final Map<String, CapturedGuiLoreEntry> capturedGuiLoreEntries = new ConcurrentHashMap<>();
+    private static final int MAX_CAPTURED_GUI_LORE_ENTRIES = 48;
+
     private final Map<UUID, TitleTimesState> playerTitleTimes = new ConcurrentHashMap<>();
     private final Set<UUID> creativePlayers = ConcurrentHashMap.newKeySet();
     private volatile UUID javaTabMirrorUuid = null;
@@ -349,12 +355,61 @@ public final class BedrockChatPacketListener implements PacketListener {
         String osName = resolveDeviceOsName(fg);
         boolean mobile = "GOOGLE".equals(osName) || "ANDROID".equals(osName)
                 || "IOS".equals(osName) || "AMAZON".equals(osName);
-        BedrockSession session = new BedrockSession(true, mobile);
+        String clientVer = null;
+        try {
+            clientVer = fg.getVersion();
+        } catch (Throwable ignored) {
+        }
+        boolean nativeArabic = hasNativeArabicRtl(clientVer);
+        BedrockSession session = new BedrockSession(true, mobile, nativeArabic);
         sessionCache.put(uuid, session);
         if (plugin.isDebugRgb()) {
-            plugin.getLogger().info("[RgbDebug] Bedrock session: uuid=" + uuid + " deviceOs=" + osName + " mobileUi=" + mobile);
+            plugin.getLogger().info("[RgbDebug] Bedrock session: uuid=" + uuid + " deviceOs=" + osName
+                    + " ver=" + clientVer + " mobileUi=" + mobile + " nativeArabicRtl=" + nativeArabic);
         }
         return session;
+    }
+
+    /**
+     * Mojang added official native Arabic/Persian RTL BiDi + contextual letter shaping to Minecraft Bedrock
+     * starting in version 26.70 (reported by Floodgate as {@code 1.26.70+} or {@code 26.70+}, MCPE-235981).
+     * Running server-side {@link ArabicShaper} on those clients double-reverses Arabic text (e.g. تيست -> تسيت).
+     */
+    static boolean hasNativeArabicRtl(String version) {
+        if (version == null || version.isEmpty()) {
+            return false;
+        }
+        int[] nums = new int[3];
+        int count = 0;
+        int cur = 0;
+        boolean inNum = false;
+        for (int i = 0; i < version.length() && count < 3; i++) {
+            char c = version.charAt(i);
+            if (c >= '0' && c <= '9') {
+                cur = cur * 10 + (c - '0');
+                inNum = true;
+            } else if (inNum) {
+                nums[count++] = cur;
+                cur = 0;
+                inNum = false;
+            }
+        }
+        if (inNum && count < 3) {
+            nums[count++] = cur;
+        }
+        if (count < 2) {
+            return false;
+        }
+        if (nums[0] >= 26) {
+            return nums[0] > 26 || nums[1] >= 70;
+        }
+        if (nums[0] == 1) {
+            if (nums[1] > 26) {
+                return true;
+            }
+            return nums[1] == 26 && count >= 3 && nums[2] >= 70;
+        }
+        return false;
     }
 
     public boolean shouldFixArabic(UUID uuid) {
@@ -365,6 +420,9 @@ public final class BedrockChatPacketListener implements PacketListener {
     }
 
     private boolean shouldFixArabic(BedrockSession session) {
+        if (session.nativeArabicRtl()) {
+            return false;
+        }
         return switch (plugin.getArabicShapingMode()) {
             case ALL -> true;
             case MOBILE -> session.mobileDevice();
@@ -623,13 +681,17 @@ public final class BedrockChatPacketListener implements PacketListener {
             return;
         } else if (packetType == PacketType.Play.Server.OPEN_WINDOW) {
             WrapperPlayServerOpenWindow wrapper = new WrapperPlayServerOpenWindow(event);
+            int menuType = wrapper.getType();
             int containerId = wrapper.getContainerId();
             if (containerId > 0) {
-                int estimatedTop = estimateTopContainerSlots(wrapper.getType());
+                int estimatedTop = estimateTopContainerSlots(menuType);
                 playerOpenWindow.put(uuid, new OpenWindowState(containerId, estimatedTop));
             }
             Component original = wrapper.getTitle();
-            Component updated = processRootComponent(original, false, fixArabic, mobileUi);
+            boolean isChestScreen = (menuType >= 0 && menuType <= 5);
+            Component updated = isChestScreen
+                    ? processChestTitleComponent(original, fixArabic, mobileUi)
+                    : processRootComponent(original, false, fixArabic, mobileUi);
             if (updated != original) {
                 wrapper.setTitle(updated);
                 event.markForReEncode(true);
@@ -1239,11 +1301,17 @@ public final class BedrockChatPacketListener implements PacketListener {
     }
 
     private boolean transformItemComponents(ItemStack stack, boolean doTooltips, boolean doBooks, boolean fixArabic, boolean mobileUi) {
-        return transformItemComponents(stack, doTooltips, doBooks, fixArabic, mobileUi, 0);
+        return transformItemComponents(stack, doTooltips, doBooks, fixArabic, mobileUi, 0, false);
     }
 
     private boolean transformItemComponents(
             ItemStack stack, boolean doTooltips, boolean doBooks, boolean fixArabic, boolean mobileUi, int depth
+    ) {
+        return transformItemComponents(stack, doTooltips, doBooks, fixArabic, mobileUi, depth, false);
+    }
+
+    private boolean transformItemComponents(
+            ItemStack stack, boolean doTooltips, boolean doBooks, boolean fixArabic, boolean mobileUi, int depth, boolean allow24BitTooltip
     ) {
         if (stack == null || stack.isEmpty() || !stack.hasComponentPatches() || depth > 3) {
             return false;
@@ -1260,35 +1328,47 @@ public final class BedrockChatPacketListener implements PacketListener {
         boolean modified = false;
 
         if (doTooltips) {
+            Component rawNameForAudit = null;
+            List<Component> rawLoreForAudit = null;
+
             Optional<?> customNameOpt = patches.get(ComponentTypes.CUSTOM_NAME);
-            if (customNameOpt != null && customNameOpt.isPresent() && customNameOpt.get() instanceof Component origName) {
-                Component updated = processTooltipComponent(origName, fixArabic, mobileUi);
-                if (updated != origName) {
-                    stack.setComponent(ComponentTypes.CUSTOM_NAME, updated);
-                    modified = true;
-                }
-            }
-
             Optional<?> itemNameOpt = patches.get(ComponentTypes.ITEM_NAME);
-            if (itemNameOpt != null && itemNameOpt.isPresent() && itemNameOpt.get() instanceof Component origItemName) {
-                Component updated = processTooltipComponent(origItemName, fixArabic, mobileUi);
-                if (updated != origItemName) {
-                    stack.setComponent(ComponentTypes.ITEM_NAME, updated);
-                    modified = true;
-                }
-            }
-
             Optional<?> loreOpt = patches.get(ComponentTypes.LORE);
-            if (loreOpt != null && loreOpt.isPresent() && loreOpt.get() instanceof ItemLore lore) {
-                List<Component> lines = lore.getLines();
-                if (lines != null && !lines.isEmpty()) {
+
+            Component origNameComp = (customNameOpt != null && customNameOpt.isPresent() && customNameOpt.get() instanceof Component c) ? c : null;
+            Component origItemNameComp = (itemNameOpt != null && itemNameOpt.isPresent() && itemNameOpt.get() instanceof Component c) ? c : null;
+            List<Component> origLoreLines = (loreOpt != null && loreOpt.isPresent() && loreOpt.get() instanceof ItemLore il) ? il.getLines() : null;
+
+            rawNameForAudit = origNameComp != null ? origNameComp : origItemNameComp;
+            rawLoreForAudit = origLoreLines;
+
+            boolean used24BitTooltip = false;
+
+            if (!used24BitTooltip) {
+                if (origNameComp != null) {
+                    Component updated = processTooltipComponent(origNameComp, fixArabic, mobileUi);
+                    if (updated != origNameComp) {
+                        stack.setComponent(ComponentTypes.CUSTOM_NAME, updated);
+                        modified = true;
+                    }
+                }
+
+                if (origItemNameComp != null) {
+                    Component updated = processTooltipComponent(origItemNameComp, fixArabic, mobileUi);
+                    if (updated != origItemNameComp) {
+                        stack.setComponent(ComponentTypes.ITEM_NAME, updated);
+                        modified = true;
+                    }
+                }
+
+                if (origLoreLines != null && !origLoreLines.isEmpty()) {
                     List<Component> newLines = null;
-                    for (int i = 0; i < lines.size(); i++) {
-                        Component origLine = lines.get(i);
+                    for (int i = 0; i < origLoreLines.size(); i++) {
+                        Component origLine = origLoreLines.get(i);
                         Component updatedLine = processTooltipComponent(origLine, fixArabic, mobileUi);
                         if (updatedLine != origLine) {
                             if (newLines == null) {
-                                newLines = new ArrayList<>(lines);
+                                newLines = new ArrayList<>(origLoreLines);
                             }
                             newLines.set(i, updatedLine);
                         }
@@ -1297,6 +1377,13 @@ public final class BedrockChatPacketListener implements PacketListener {
                         stack.setComponent(ComponentTypes.LORE, new ItemLore(newLines));
                         modified = true;
                     }
+                }
+            }
+
+            if (rawNameForAudit != null || rawLoreForAudit != null) {
+                String itemLabel = rawNameForAudit != null ? plainPreview(rawNameForAudit, 36) : "Item";
+                if (!itemLabel.isEmpty()) {
+                    captureGuiOrLoreColors(itemLabel, false, used24BitTooltip, rawNameForAudit, rawLoreForAudit);
                 }
             }
 
@@ -2352,6 +2439,399 @@ public final class BedrockChatPacketListener implements PacketListener {
             transformed = transformed.append(Component.text(String.valueOf((char) SCOREBOARD_24BIT_COLORS[ui24Slot][0])));
         }
         return transformed;
+    }
+
+    private static final int[][] CHEST_EXTRA_24BIT_COLORS = {
+            { 0x9B9E,  50, 230, 230 }, // #32E6E6 Rare Crate Cyan (ui/chest_screen.json chest_rgb_14)
+            { 0x9B9F, 230, 170,  50 }, // #E6AA32 Legendary Crate Gold (ui/chest_screen.json chest_rgb_15)
+            { 0x9BA0,  75,  50, 150 }, // #4B3296 Epic Crate Purple (ui/chest_screen.json chest_rgb_16)
+            { 0x9BA1, 255, 179,   0 }, // #FFB300 Blaze Spawner Orange-Gold (ui/chest_screen.json chest_rgb_17)
+            { 0x9BA2, 255, 244, 204 }  // #FFF4CC Blaze Spawner Cream-White (ui/chest_screen.json chest_rgb_18)
+    };
+
+    static final int DYNAMIC_CHEST24_MARKER_START = 0x9BA3;
+    static final int MAX_DYNAMIC_CHEST24 = 24; // U+9BA3..U+9BBA (verified blank cells in font/glyph_9B.png)
+    private static volatile int[][] dynamicChest24BitColors = new int[0][];
+
+    static int[][] getBuiltinChest24BitColors() {
+        int[][] out = new int[SCOREBOARD_24BIT_COLORS.length + CHEST_EXTRA_24BIT_COLORS.length][4];
+        int idx = 0;
+        for (int[] c : SCOREBOARD_24BIT_COLORS) {
+            out[idx++] = new int[]{ c[0], c[1], c[2], c[3] };
+        }
+        for (int[] c : CHEST_EXTRA_24BIT_COLORS) {
+            out[idx++] = new int[]{ c[0], c[1], c[2], c[3] };
+        }
+        return out;
+    }
+
+    static boolean isMatchedByBuiltinChest24(int r, int g, int b) {
+        if (matchScoreboard24BitSlot(r, g, b) >= 0) return true;
+        for (int[] c : CHEST_EXTRA_24BIT_COLORS) {
+            if (Math.abs(c[1] - r) <= 2 && Math.abs(c[2] - g) <= 2 && Math.abs(c[3] - b) <= 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void setDynamicChest24BitColors(List<int[]> rgbList) {
+        if (rgbList == null || rgbList.isEmpty()) {
+            dynamicChest24BitColors = new int[0][];
+            return;
+        }
+        int n = Math.min(MAX_DYNAMIC_CHEST24, rgbList.size());
+        int[][] next = new int[n][4];
+        for (int i = 0; i < n; i++) {
+            int[] rgb = rgbList.get(i);
+            next[i] = new int[]{ DYNAMIC_CHEST24_MARKER_START + i, rgb[0] & 0xFF, rgb[1] & 0xFF, rgb[2] & 0xFF };
+        }
+        dynamicChest24BitColors = next;
+    }
+
+    static int getActiveDynamicChest24Count() {
+        return dynamicChest24BitColors.length;
+    }
+
+    static int matchChest24BitSlot(int r, int g, int b) {
+        int base = matchScoreboard24BitSlot(r, g, b);
+        if (base >= 0) return base;
+        for (int i = 0; i < CHEST_EXTRA_24BIT_COLORS.length; i++) {
+            int[] c = CHEST_EXTRA_24BIT_COLORS[i];
+            if (Math.abs(c[1] - r) <= 2 && Math.abs(c[2] - g) <= 2 && Math.abs(c[3] - b) <= 2) {
+                return SCOREBOARD_24BIT_COLORS.length + i;
+            }
+        }
+        int[][] dyn = dynamicChest24BitColors;
+        int dynOffset = SCOREBOARD_24BIT_COLORS.length + CHEST_EXTRA_24BIT_COLORS.length;
+        for (int i = 0; i < dyn.length; i++) {
+            int[] c = dyn[i];
+            if (Math.abs(c[1] - r) <= 2 && Math.abs(c[2] - g) <= 2 && Math.abs(c[3] - b) <= 2) {
+                return dynOffset + i;
+            }
+        }
+        return -1;
+    }
+
+    private static int[] getChest24BitColor(int slot) {
+        if (slot < 0) return null;
+        if (slot < SCOREBOARD_24BIT_COLORS.length) {
+            return SCOREBOARD_24BIT_COLORS[slot];
+        }
+        int extraIdx = slot - SCOREBOARD_24BIT_COLORS.length;
+        if (extraIdx < CHEST_EXTRA_24BIT_COLORS.length) {
+            return CHEST_EXTRA_24BIT_COLORS[extraIdx];
+        }
+        int dynIdx = extraIdx - CHEST_EXTRA_24BIT_COLORS.length;
+        int[][] dyn = dynamicChest24BitColors;
+        if (dynIdx >= 0 && dynIdx < dyn.length) {
+            return dyn[dynIdx];
+        }
+        return null;
+    }
+
+    private static boolean isNearNeutralGrayRgb(int r, int g, int b) {
+        int max = Math.max(r, Math.max(g, b));
+        int min = Math.min(r, Math.min(g, b));
+        return (max - min) <= 18;
+    }
+
+    /**
+     * Scans a Chest GUI title for a single main chromatic 24-bit color slot ({@code chest_rgb_0..14}),
+     * ignoring near-neutral gray prefix bullets (like {@code #6C6C62} on {@code ● ᴍʏᴛʜɪᴄ ᴄʀᴀᴛᴇ}) so the
+     * bullet keeps its exact gray glyph while the main title renders with exact 24-bit JSON UI color (dE=0.000).
+     */
+    private static int detectChest24BitSlot(Component comp, int[] state) {
+        if (comp == null || state[0] == -2) {
+            return state[0];
+        }
+        TextColor col = comp.color();
+        if (col != null && !(col instanceof NamedTextColor)) {
+            int r = col.red(), g = col.green(), b = col.blue();
+            int slot = matchChest24BitSlot(r, g, b);
+            if (slot >= 0) {
+                if (state[0] == -1) state[0] = slot;
+                else if (state[0] != slot) { state[0] = -2; return -2; }
+            } else if (!isNearNeutralGrayRgb(r, g, b)) {
+                state[0] = -2;
+                return -2;
+            }
+        }
+        if (comp instanceof TextComponent tc) {
+            String s = tc.content();
+            for (int i = 0, len = s.length(); i + 13 < len; i++) {
+                if (s.charAt(i) == '\u00A7' && (s.charAt(i + 1) == 'x' || s.charAt(i + 1) == 'X')) {
+                    int rgb = parseLegacyHexAt(s, i);
+                    if (rgb >= 0) {
+                        int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                        int slot = matchChest24BitSlot(r, g, b);
+                        if (slot >= 0) {
+                            if (state[0] == -1) state[0] = slot;
+                            else if (state[0] != slot) { state[0] = -2; return -2; }
+                        } else if (!isNearNeutralGrayRgb(r, g, b)) {
+                            state[0] = -2;
+                            return -2;
+                        }
+                        i += 13;
+                    }
+                }
+            }
+        }
+        for (Component child : comp.children()) {
+            if (detectChest24BitSlot(child, state) == -2) {
+                return -2;
+            }
+        }
+        return state[0];
+    }
+
+    /**
+     * Transforms a Chest GUI title (generic 9x1..9x6 rendered by {@code ui/chest_screen.json}) with exact
+     * 24-bit JSON UI color layers ({@code chest_rgb_0..14}) so single-hex chest titles (e.g. Mythic/Vote/Rare Crate)
+     * render with {@code dE=0.000} and zero resize shift at every window size on PC and Mobile.
+     */
+    private Component processChestTitleComponent(Component root, boolean fixArabic, boolean mobileUi) {
+        if (root == null) {
+            return null;
+        }
+        int[] slotState = new int[]{ -1 };
+        int ui24Slot = detectChest24BitSlot(root, slotState);
+        int[] matchedColor = ui24Slot >= 0 ? getChest24BitColor(ui24Slot) : null;
+        if (matchedColor == null) {
+            ui24Slot = -1;
+        }
+        Component working = root;
+        if (ui24Slot >= 0) {
+            working = rewriteChestTitle24BitColor(root, ui24Slot, false, null);
+            RgbGlyphMapper.recordLiveUi24BitColor(matchedColor[1], matchedColor[2], matchedColor[3], mobileUi, "chest_rgb_" + ui24Slot);
+            if (plugin.isDebugRgb() && loggedSb24BitSlots.add(0x400 + ui24Slot)) {
+                plugin.getLogger().info(String.format(java.util.Locale.ROOT,
+                        "[RgbDebug] CHEST-24BIT #%02X%02X%02X -> marker \\u%04X (exact 24-bit JSON UI, resize-immune, dE=0.000 [OK])",
+                        matchedColor[1], matchedColor[2], matchedColor[3], matchedColor[0]));
+            }
+        } else {
+            // Auto-learn any custom single-color chromatic Chest GUI title on ANY server so ServerRgbOptimizer
+            // automatically bakes a resize-immune 24-bit JSON UI layer (chest_rgb_19..42) for it!
+            ServerRgbOptimizer opt = plugin.getRgbOptimizer();
+            if (opt != null) {
+                java.util.LinkedHashSet<Integer> titleColors = new java.util.LinkedHashSet<>();
+                RgbGlyphMapper.extractCustomRgbColors(root, titleColors);
+                int singleChromatic = -1;
+                boolean multi = false;
+                for (int rgb : titleColors) {
+                    int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                    if (!isNearNeutralGrayRgb(r, g, b)) {
+                        if (singleChromatic == -1) {
+                            singleChromatic = rgb;
+                        } else if (singleChromatic != rgb) {
+                            multi = true;
+                            break;
+                        }
+                    }
+                }
+                if (!multi && singleChromatic != -1) {
+                    opt.recordPriorityChestTitleColor(
+                            (singleChromatic >> 16) & 0xFF,
+                            (singleChromatic >> 8) & 0xFF,
+                            singleChromatic & 0xFF
+                    );
+                }
+            }
+        }
+        Component transformed = processRootComponent(working, false, fixArabic, mobileUi);
+        if (ui24Slot >= 0 && transformed != null) {
+            transformed = transformed.append(Component.text(String.valueOf((char) matchedColor[0])));
+        }
+        captureGuiOrLoreColors("GUI: " + plainPreview(root, 40), true, ui24Slot >= 0, root, null);
+        return transformed;
+    }
+
+    private void captureGuiOrLoreColors(
+            String label, boolean chestTitle, boolean chest24Bit, Component primary, List<Component> extraLines
+    ) {
+        if (label == null || label.isEmpty() || capturedGuiLoreEntries.size() >= MAX_CAPTURED_GUI_LORE_ENTRIES) {
+            return;
+        }
+        if (capturedGuiLoreEntries.containsKey(label)) {
+            return;
+        }
+        java.util.LinkedHashSet<Integer> colors = new java.util.LinkedHashSet<>();
+        if (primary != null) {
+            RgbGlyphMapper.extractCustomRgbColors(primary, colors);
+        }
+        if (extraLines != null) {
+            for (Component line : extraLines) {
+                RgbGlyphMapper.extractCustomRgbColors(line, colors);
+            }
+        }
+        if (!colors.isEmpty()) {
+            capturedGuiLoreEntries.putIfAbsent(label, new CapturedGuiLoreEntry(label, chestTitle, chest24Bit, colors));
+        }
+    }
+
+    private static String plainPreview(Component comp, int maxLen) {
+        if (comp == null) return "";
+        StringBuilder sb = new StringBuilder();
+        collectPlainText(comp, sb, maxLen + 8);
+        String s = sb.toString().replaceAll("\u00A7.", "").trim();
+        return s.length() > maxLen ? s.substring(0, maxLen) : s;
+    }
+
+    private static void collectPlainText(Component comp, StringBuilder out, int limit) {
+        if (comp == null || out.length() >= limit) return;
+        if (comp instanceof TextComponent tc) {
+            out.append(tc.content());
+        }
+        for (Component child : comp.children()) {
+            collectPlainText(child, out, limit);
+            if (out.length() >= limit) return;
+        }
+    }
+
+    /**
+     * Dumps captured Bedrock Chest GUI titles and Item Lore RGB colors, verifying each against Java 24-bit colors
+     * in both Big Window (smoothstep) and Small Window (linear), and collects any drifting colors for auto-fix.
+     */
+    public int dumpGuiAndLoreAudit(java.util.function.Consumer<String> sink, java.util.Set<Integer> outDriftingRgb) {
+        if (capturedGuiLoreEntries.isEmpty()) {
+            sink.accept("[GuiLoreAudit] No Bedrock GUI/Lore packets captured yet (open a GUI on Bedrock or check live inventory scan below).");
+            return 0;
+        }
+        int totalColors = 0;
+        int exactCount = 0;
+        int driftCount = 0;
+        for (CapturedGuiLoreEntry entry : capturedGuiLoreEntries.values()) {
+            StringBuilder line = new StringBuilder();
+            line.append("  [").append(entry.chestTitle ? (entry.chest24Bit ? "CHEST-24BIT" : "CHEST-TITLE") : "ITEM-LORE")
+                    .append("] \"").append(entry.label).append("\" ->");
+            for (int rgb : entry.rgbColors) {
+                totalColors++;
+                if (entry.chestTitle && entry.chest24Bit && matchChest24BitSlot((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF) >= 0) {
+                    exactCount++;
+                    line.append(String.format(java.util.Locale.ROOT, " Java=#%06X->24bit-EXACT(dE=0.000)", rgb));
+                } else {
+                    RgbGlyphMapper.UiColorComparison cmp = RgbGlyphMapper.inspectUiOrLoreColor(rgb, false, false, !entry.chestTitle);
+                    boolean drift = cmp.smoothDe() >= 0.045f || cmp.linGrayCollapse();
+                    if (drift) {
+                        driftCount++;
+                        if (outDriftingRgb != null) outDriftingRgb.add(rgb);
+                    } else {
+                        exactCount++;
+                    }
+                    line.append(String.format(java.util.Locale.ROOT,
+                            " Java=#%06X->big=#%06X(dE=%.3f)/small=#%06X[%s%s]",
+                            rgb, cmp.smoothRgb(), cmp.smoothDe(), cmp.linearRgb(), cmp.formula(),
+                            drift ? ",DRIFT" : ",OK"));
+                }
+            }
+            sink.accept(line.toString());
+        }
+        sink.accept(String.format(java.util.Locale.ROOT,
+                "[GuiLoreAudit-Summary] entries=%d colors=%d ok/exact=%d drifting=%d",
+                capturedGuiLoreEntries.size(), totalColors, exactCount, driftCount));
+        return totalColors;
+    }
+
+    /**
+     * Collects any captured single-chromatic Chest GUI title RGB colors that are not yet matched by any
+     * active built-in or dynamic 24-bit Chest GUI slot.
+     */
+    public void collectUncoveredChestTitleColors(java.util.Set<Integer> out) {
+        if (out == null) return;
+        for (CapturedGuiLoreEntry entry : capturedGuiLoreEntries.values()) {
+            if (!entry.chestTitle || entry.chest24Bit) continue;
+            int singleChromatic = -1;
+            boolean multi = false;
+            for (int rgb : entry.rgbColors) {
+                int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                if (!isNearNeutralGrayRgb(r, g, b)) {
+                    if (singleChromatic == -1) singleChromatic = rgb;
+                    else if (singleChromatic != rgb) { multi = true; break; }
+                }
+            }
+            if (!multi && singleChromatic != -1) {
+                int r = (singleChromatic >> 16) & 0xFF, g = (singleChromatic >> 8) & 0xFF, b = singleChromatic & 0xFF;
+                if (matchChest24BitSlot(r, g, b) < 0) {
+                    out.add(singleChromatic);
+                }
+            }
+        }
+    }
+
+    /**
+     * Same as {@link #rewriteScoreboard24BitColor} but keeps any uncolored sibling text dark gray ({@code §8})
+     * so default-colored prefixes (e.g. {@code • }) never inherit the 24-bit chest label tint.
+     */
+    private static Component rewriteChestTitle24BitColor(
+            Component comp, int targetSlot, boolean inheritedBold, TextColor inheritedColor
+    ) {
+        if (comp == null) {
+            return null;
+        }
+        TextDecoration.State boldState = comp.decoration(TextDecoration.BOLD);
+        boolean effectiveBold = boldState == TextDecoration.State.TRUE
+                || (boldState == TextDecoration.State.NOT_SET && inheritedBold);
+        TextColor ownColor = comp.color();
+        TextColor effectiveColor = ownColor != null ? ownColor : inheritedColor;
+        boolean matchedHere = ownColor != null && !(ownColor instanceof NamedTextColor)
+                && matchChest24BitSlot(ownColor.red(), ownColor.green(), ownColor.blue()) == targetSlot;
+
+        Component out = comp;
+        if (comp instanceof TextComponent tc) {
+            String s = tc.content();
+            boolean hasLegacyCode = s.indexOf('\u00A7') >= 0;
+            if (hasLegacyCode) {
+                StringBuilder sb = null;
+                int len = s.length();
+                for (int i = 0; i < len; i++) {
+                    if (i + 13 < len && s.charAt(i) == '\u00A7' && (s.charAt(i + 1) == 'x' || s.charAt(i + 1) == 'X')) {
+                        int rgb = parseLegacyHexAt(s, i);
+                        if (rgb >= 0 && matchChest24BitSlot((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF) == targetSlot) {
+                            if (sb == null) {
+                                sb = new StringBuilder(len);
+                                sb.append(s, 0, i);
+                            }
+                            sb.append(effectiveBold ? "\u00A7r\u00A7l" : "\u00A7r");
+                            i += 13;
+                            continue;
+                        }
+                    }
+                    if (sb != null) {
+                        sb.append(s.charAt(i));
+                    }
+                }
+                if (sb != null) {
+                    out = tc.content(sb.toString());
+                }
+            }
+            if (matchedHere) {
+                String cur = ((TextComponent) out).content();
+                if (!cur.isEmpty() && !cur.startsWith("\u00A7r")) {
+                    out = ((TextComponent) out).content((effectiveBold ? "\u00A7r\u00A7l" : "\u00A7r") + cur);
+                }
+                out = out.color(null);
+            } else if (effectiveColor == null && !s.isEmpty() && !s.startsWith("\u00A7")) {
+                // Keep uncolored chest title text dark gray instead of inheriting the 24-bit label color
+                out = out.color(NamedTextColor.DARK_GRAY);
+            }
+        } else if (matchedHere) {
+            out = out.color(null);
+        }
+
+        List<Component> children = out.children();
+        if (!children.isEmpty()) {
+            List<Component> newChildren = new ArrayList<>(children.size());
+            boolean changed = false;
+            for (Component child : children) {
+                Component nc = rewriteChestTitle24BitColor(child, targetSlot, effectiveBold, effectiveColor);
+                if (nc != child) changed = true;
+                newChildren.add(nc);
+            }
+            if (changed) {
+                out = out.children(newChildren);
+            }
+        }
+        return out;
     }
 
     private Component processScoreboardComponent(Component root, boolean fixArabic, boolean mobileUi) {

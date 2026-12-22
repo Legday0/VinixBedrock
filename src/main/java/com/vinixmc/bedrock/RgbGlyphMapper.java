@@ -103,7 +103,7 @@ public final class RgbGlyphMapper {
     // spikes and opposite-hue/gray bleed (e.g. §h beige or §i iron stealing pale greens/blues),
     // and keeps near-neutral grays & slate-grays (C < 0.042, e.g. #706770 / #94A3B8 / #475569) strictly untinted
     // (avoiding smoothstep blue-purple edge fringes from UN palettes and off-hue dark slate tints).
-    private static final float OKLAB_L_WEIGHT = 0.85f;
+    private static final float OKLAB_L_WEIGHT = 1.15f;
     private static final float OKLAB_C_WEIGHT = 1.25f;
     private static final float OKLAB_H_WEIGHT = 2.15f;
     private static final float NEUTRAL_CHROMA_SQ = 0.042f * 0.042f;
@@ -170,6 +170,12 @@ public final class RgbGlyphMapper {
         // Clamp dominant bright channels (>= 216) to full 255 so F11/Half-screen Linear rendering
         // keeps 100% vivid brightness instead of collapsing 216..254 down to dark gray 115..127!
         if (target >= 216) return 255;
+        return inverseSmoothstepRawByte(target);
+    }
+
+    private static int inverseSmoothstepRawByte(int target) {
+        if (target <= 32) return 0;
+        if (target >= 240) return 255;
         int bestX = 102;
         int bestErr = 999;
         for (int x = 76; x <= 128; x++) {
@@ -183,12 +189,39 @@ public final class RgbGlyphMapper {
     }
 
     /**
+     * Computes resize-safe inverse-smoothstep PNG pixel RGB for a 2D UI {@code UN/UB} palette.
+     * Clamps dark channels ({@code <= 32}) to {@code 0} and dominant bright channels (chromatic max {@code >= 205}
+     * or bright channels {@code >= 235}, while keeping subtle near-white pastels like {@code (227,222,255)} distinct
+     * from pure white) to {@code 255} so smaller PC windows (Linear shader) stay vivid instead of collapsing to gray.
+     */
+    static int[] inverseSmoothstepRgb(int r, int g, int b) {
+        int max = Math.max(r, Math.max(g, b));
+        int min = Math.min(r, Math.min(g, b));
+        int span = max - min;
+        boolean chromatic = span >= 30;
+        boolean subtlePastel = (max == 255 && span < 40);
+        int pr = clampInverseChannel(r, max, chromatic, subtlePastel);
+        int pg = clampInverseChannel(g, max, chromatic, subtlePastel);
+        int pb = clampInverseChannel(b, max, chromatic, subtlePastel);
+        return new int[]{pr, pg, pb};
+    }
+
+    private static int clampInverseChannel(int c, int max, boolean chromatic, boolean subtlePastel) {
+        if (c <= 32) return 0;
+        if (chromatic && c == max && c >= 205) return 255;
+        if (c >= 235 && !(subtlePastel && c < max)) return 255;
+        return inverseSmoothstepRawByte(c);
+    }
+
+    /**
      * Precomputed palette entry storing exact 1.0x OKLab coordinates (PC & 3D World) and
      * Mobile 2D UI {@code smoothstep(0.3, 0.5)} OKLab coordinates for every (entry * multiplier)
      * product, plus a flag for pastel palettes (min(R,G,B) >= 128) which turn pure white in 2D UI.
      */
     private static final class PaletteEntry {
         final int r, g, b;
+        final int rawR, rawG, rawB;
+        final int smoothR, smoothG, smoothB;
         final char[] glyphs;
         final float[] prodL;
         final float[] prodA;
@@ -209,18 +242,21 @@ public final class RgbGlyphMapper {
             this.b = b;
             this.glyphs = glyphs;
             this.preCompensatedUi = preCompensatedUi;
-            int rawR = preCompensatedUi ? inverseSmoothstepByte(r) : r;
-            int rawG = preCompensatedUi ? inverseSmoothstepByte(g) : g;
-            int rawB = preCompensatedUi ? inverseSmoothstepByte(b) : b;
-            int sr = preCompensatedUi ? r : smoothstepByte(r);
-            int sg = preCompensatedUi ? g : smoothstepByte(g);
-            int sb = preCompensatedUi ? b : smoothstepByte(b);
+            int[] raw = preCompensatedUi ? inverseSmoothstepRgb(r, g, b) : new int[]{r, g, b};
+            this.rawR = raw[0];
+            this.rawG = raw[1];
+            this.rawB = raw[2];
+            int sr = smoothstepByte(this.rawR);
+            int sg = smoothstepByte(this.rawG);
+            int sb = smoothstepByte(this.rawB);
+            this.smoothR = sr;
+            this.smoothG = sg;
+            this.smoothB = sb;
             // Bedrock 2D UI executes smoothstep(0.3, 0.5) on Mobile, Console, AND PC Maximized Windowed.
             // Now that ALL glyph cells in VinixMC.mcpack have nearest-opaque Alpha-RGB bleed padding (A=0, R, G, B),
             // bilinear edge filtering never pulls mid-channel RGBs down the smoothstep cliff. We only exclude
             // pure-white-collapsed pastels (sr==255 && sg==255 && sb==255) which carry no tint over vanilla §f.
-            this.uiSmoothstepInvariant = preCompensatedUi
-                    || !(sr == 255 && sg == 255 && sb == 255)
+            this.uiSmoothstepInvariant = !(sr == 255 && sg == 255 && sb == 255)
                     || (sr == 0 && sg == 0 && sb == 0);
             int n = MULTIPLIERS.length;
             this.prodL = new float[n];
@@ -288,7 +324,8 @@ public final class RgbGlyphMapper {
 
     private record LiveUiColorRecord(
             int targetRgb, boolean bold, boolean mobileUi, boolean classicOnly,
-            int linearRgb, int smoothRgb, float deltaOklab, float deltaL, String formula
+            int linearRgb, int smoothRgb, float deltaOklab, float deltaL,
+            float linDeltaOklab, boolean linGrayCollapse, String formula
     ) {
     }
 
@@ -312,14 +349,8 @@ public final class RgbGlyphMapper {
             formula = "vanilla §" + m.code;
         } else {
             PaletteEntry e = match.entry;
-            int rawR = e.preCompensatedUi ? inverseSmoothstepByte(e.r) : e.r;
-            int rawG = e.preCompensatedUi ? inverseSmoothstepByte(e.g) : e.g;
-            int rawB = e.preCompensatedUi ? inverseSmoothstepByte(e.b) : e.b;
-            linR = (rawR * m.r) / 255; linG = (rawG * m.g) / 255; linB = (rawB * m.b) / 255;
-            int sr = e.preCompensatedUi ? e.r : smoothstepByte(e.r);
-            int sg = e.preCompensatedUi ? e.g : smoothstepByte(e.g);
-            int sb2 = e.preCompensatedUi ? e.b : smoothstepByte(e.b);
-            ssR = (sr * m.r) / 255; ssG = (sg * m.g) / 255; ssB = (sb2 * m.b) / 255;
+            linR = (e.rawR * m.r) / 255; linG = (e.rawG * m.g) / 255; linB = (e.rawB * m.b) / 255;
+            ssR = (e.smoothR * m.r) / 255; ssG = (e.smoothG * m.g) / 255; ssB = (e.smoothB * m.b) / 255;
             String pTag = e.preCompensatedUi ? (bold ? "UB" : "UN") : (bold ? "B" : "N");
             formula = "§" + m.code + "*" + pTag + "(" + e.r + "," + e.g + "," + e.b + ")";
         }
@@ -333,9 +364,16 @@ public final class RgbGlyphMapper {
         float da = oLab[1] - tLab[1];
         float db = oLab[2] - tLab[2];
         float dE = (float) Math.sqrt(dL * dL + da * da + db * db);
+        float[] lLab = toOklab(linR, linG, linB);
+        float lDL = lLab[0] - tLab[0], lDa = lLab[1] - tLab[1], lDb = lLab[2] - tLab[2];
+        float linDE = (float) Math.sqrt(lDL * lDL + lDa * lDa + lDb * lDb);
+        float tChroma = (float) Math.sqrt(tLab[1] * tLab[1] + tLab[2] * tLab[2]);
+        float lChroma = (float) Math.sqrt(lLab[1] * lLab[1] + lLab[2] * lLab[2]);
+        boolean linGrayCollapse = (tChroma >= 0.08f && lChroma < 0.035f) || (lDL < -0.20f);
         int linRgb = ((linR & 0xFF) << 16) | ((linG & 0xFF) << 8) | (linB & 0xFF);
         int ssRgb = ((ssR & 0xFF) << 16) | ((ssG & 0xFF) << 8) | (ssB & 0xFF);
-        LIVE_UI_AUDIT.putIfAbsent(key, new LiveUiColorRecord(rgb, bold, mobileUi, classicOnly, linRgb, ssRgb, dE, dL, formula));
+        LIVE_UI_AUDIT.putIfAbsent(key, new LiveUiColorRecord(
+                rgb, bold, mobileUi, classicOnly, linRgb, ssRgb, dE, dL, linDE, linGrayCollapse, formula));
     }
 
     /**
@@ -352,7 +390,7 @@ public final class RgbGlyphMapper {
             return;
         }
         LIVE_UI_AUDIT.putIfAbsent(key, new LiveUiColorRecord(
-                rgb, false, mobileUi, false, rgb, rgb, 0.0f, 0.0f,
+                rgb, false, mobileUi, false, rgb, rgb, 0.0f, 0.0f, 0.0f, false,
                 "24bit-UI(" + (label != null ? label : "exact") + ")"
         ));
     }
@@ -367,7 +405,7 @@ public final class RgbGlyphMapper {
             boolean uiMode, boolean mobileUi, boolean classicOnly, ResolvedMatch match
     ) {
         java.util.logging.Logger log = debugLogger;
-        if (log == null || match == null || DEBUG_SEEN_KEYS.size() >= 512) {
+        if (log == null || match == null || Boolean.TRUE.equals(PREWARMING.get()) || DEBUG_SEEN_KEYS.size() >= 512) {
             return;
         }
         String key = kindLabel + '|' + ((r << 16) | (g << 8) | b) + '|' + bold + '|' + minSlots
@@ -384,14 +422,8 @@ public final class RgbGlyphMapper {
             ssR = m.r; ssG = m.g; ssB = m.b;
         } else {
             PaletteEntry e = match.entry;
-            int rawR = e.preCompensatedUi ? inverseSmoothstepByte(e.r) : e.r;
-            int rawG = e.preCompensatedUi ? inverseSmoothstepByte(e.g) : e.g;
-            int rawB = e.preCompensatedUi ? inverseSmoothstepByte(e.b) : e.b;
-            linR = (rawR * m.r) / 255; linG = (rawG * m.g) / 255; linB = (rawB * m.b) / 255;
-            int sr = e.preCompensatedUi ? e.r : smoothstepByte(e.r);
-            int sg = e.preCompensatedUi ? e.g : smoothstepByte(e.g);
-            int sb = e.preCompensatedUi ? e.b : smoothstepByte(e.b);
-            ssR = (sr * m.r) / 255; ssG = (sg * m.g) / 255; ssB = (sb * m.b) / 255;
+            linR = (e.rawR * m.r) / 255; linG = (e.rawG * m.g) / 255; linB = (e.rawB * m.b) / 255;
+            ssR = (e.smoothR * m.r) / 255; ssG = (e.smoothG * m.g) / 255; ssB = (e.smoothB * m.b) / 255;
             String pTag = e.preCompensatedUi ? (bold ? "UB" : "UN") : (bold ? "B" : "N");
             desc = "§" + m.code + " * " + pTag + "(" + e.r + "," + e.g + "," + e.b + ")[" + e.glyphs.length + "]";
         }
@@ -603,9 +635,9 @@ public final class RgbGlyphMapper {
             if (safeOnly && (e.preCompensatedUi || !isCornerByte(e.r) || !isCornerByte(e.g) || !isCornerByte(e.b))) {
                 continue;
             }
-            int sr = e.preCompensatedUi ? e.r : smoothstepByte(e.r);
-            int sg = e.preCompensatedUi ? e.g : smoothstepByte(e.g);
-            int sb = e.preCompensatedUi ? e.b : smoothstepByte(e.b);
+            int sr = e.smoothR;
+            int sg = e.smoothG;
+            int sb = e.smoothB;
             for (int m = 0; m < multCount; m++) {
                 Multiplier v = MULTIPLIERS[m];
                 shades.add((((sr * v.r) / 255) << 16) | (((sg * v.g) / 255) << 8) | ((sb * v.b) / 255));
@@ -751,12 +783,9 @@ public final class RgbGlyphMapper {
             cr = mr; cg = mg; cb = mb;
         } else {
             PaletteEntry e = match.entry;
-            int sr = e.preCompensatedUi ? e.r : smoothstepByte(e.r);
-            int sg = e.preCompensatedUi ? e.g : smoothstepByte(e.g);
-            int sb = e.preCompensatedUi ? e.b : smoothstepByte(e.b);
-            cr = (sr * mr) / 255;
-            cg = (sg * mg) / 255;
-            cb = (sb * mb) / 255;
+            cr = (e.smoothR * mr) / 255;
+            cg = (e.smoothG * mg) / 255;
+            cb = (e.smoothB * mb) / 255;
         }
         float[] c = toOklab(cr, cg, cb);
         float dL = t[0] - c[0], da = t[1] - c[1], db = t[2] - c[2];
@@ -910,9 +939,10 @@ public final class RgbGlyphMapper {
 
             for (int[] cand : basisPool) {
                 // Simulate exact post-inverse-smoothstep -> smoothstep RGB in Bedrock 2D UI
-                int sr = smoothstepByte(inverseSmoothstepByte(cand[0]));
-                int sg = smoothstepByte(inverseSmoothstepByte(cand[1]));
-                int sb = smoothstepByte(inverseSmoothstepByte(cand[2]));
+                int[] rawCand = inverseSmoothstepRgb(cand[0], cand[1], cand[2]);
+                int sr = smoothstepByte(rawCand[0]);
+                int sg = smoothstepByte(rawCand[1]);
+                int sb = smoothstepByte(rawCand[2]);
 
                 float[][] prods = new float[multCount][];
                 for (int m = 0; m < multCount; m++) {
@@ -944,9 +974,10 @@ public final class RgbGlyphMapper {
             }
             selected.add(bestBase);
 
-            int sr = smoothstepByte(inverseSmoothstepByte(bestBase[0]));
-            int sg = smoothstepByte(inverseSmoothstepByte(bestBase[1]));
-            int sb = smoothstepByte(inverseSmoothstepByte(bestBase[2]));
+            int[] rawBest = inverseSmoothstepRgb(bestBase[0], bestBase[1], bestBase[2]);
+            int sr = smoothstepByte(rawBest[0]);
+            int sg = smoothstepByte(rawBest[1]);
+            int sb = smoothstepByte(rawBest[2]);
             for (int m = 0; m < multCount; m++) {
                 Multiplier mu = MULTIPLIERS[m];
                 float[] p = toOklab((sr * mu.r) / 255, (sg * mu.g) / 255, (sb * mu.b) / 255);
@@ -1096,6 +1127,13 @@ public final class RgbGlyphMapper {
         };
     }
 
+    static float oklabDistance(int r1, int g1, int b1, int r2, int g2, int b2) {
+        float[] a = toOklab(r1, g1, b1);
+        float[] b = toOklab(r2, g2, b2);
+        float dL = a[0] - b[0], dA = a[1] - b[1], dB = a[2] - b[2];
+        return (float) Math.sqrt(dL * dL + dA * dA + dB * dB);
+    }
+
     /**
      * Finds the closest chroma-weighted OKLab perceptual RGB match across all native classic &
      * material Bedrock colors plus all (basisEntry * active multiplier) combinations.
@@ -1178,11 +1216,22 @@ public final class RgbGlyphMapper {
                 }
                 float dist = oklabDistSq(tL, tA, tB, tChroma, uA, uB, nearNeutral, pL[m], pA[m], pB[m]);
                 if (smoothstepUi && uiMode && !mobileUi) {
-                    // On Windows PC 2D UI (SMOOTHSTEP primary for Maximized Windowed, with F11/Half-screen Linear guard):
-                    // Reject dark Linear collapses (e.g. N(124,58,237) or N(112,103,112)) in favor of 255-clamped vivid palettes!
+                    // On Windows PC 2D UI (SMOOTHSTEP primary for Big/Normal Window, with Linear guard for small windows):
+                    // Keep strong Smoothstep accuracy so Lore/Tooltip colors match Java (e.g. #5DB5F1 -> #5AB3FF,
+                    // #3498DB -> #3296FF) while rejecting severe dark/gray/hue Linear collapses in small windows
+                    // (e.g. #FFC107 / #FFD54F shifting to dark orange-red #FF7000, or #E6AA32 shifting to olive #789500).
                     float linDist = oklabDistSq(tL, tA, tB, tChroma, uA, uB, nearNeutral,
                             e.prodL[m], e.prodA[m], e.prodB[m]);
-                    dist = 0.90f * dist + 0.10f * linDist;
+                    dist = 0.88f * dist + 0.12f * linDist;
+                    float linDarkDrop = tL - e.prodL[m];
+                    if (linDarkDrop > 0.16f) {
+                        float ex = linDarkDrop - 0.16f;
+                        dist += 1.80f * ex * ex;
+                    }
+                    float linChromaSq = e.prodA[m] * e.prodA[m] + e.prodB[m] * e.prodB[m];
+                    if (tChroma >= 0.08f && linChromaSq < 0.035f * 0.035f) {
+                        dist += 0.05f;
+                    }
                 } else if (pcLinear2dUi) {
                     float ssDist = oklabDistSq(tL, tA, tB, tChroma, uA, uB, nearNeutral,
                             e.mobProdL[m], e.mobProdA[m], e.mobProdB[m]);
@@ -1398,9 +1447,9 @@ public final class RgbGlyphMapper {
                         return new ResolvedMatch(pe, refMatch.mult, false);
                     }
                 }
-                int sr = (smoothstepUi && !te.preCompensatedUi) ? smoothstepByte(te.r) : te.r;
-                int sg = (smoothstepUi && !te.preCompensatedUi) ? smoothstepByte(te.g) : te.g;
-                int sb = (smoothstepUi && !te.preCompensatedUi) ? smoothstepByte(te.b) : te.b;
+                int sr = smoothstepUi ? te.smoothR : te.rawR;
+                int sg = smoothstepUi ? te.smoothG : te.rawG;
+                int sb = smoothstepUi ? te.smoothB : te.rawB;
                 int tr = (sr * refMatch.mult.r) / 255;
                 int tg = (sg * refMatch.mult.g) / 255;
                 int tb = (sb * refMatch.mult.b) / 255;
@@ -3778,6 +3827,91 @@ public final class RgbGlyphMapper {
     ) {
     }
 
+    public record UiColorComparison(
+            int targetRgb, int smoothRgb, int linearRgb,
+            float smoothDe, float linearDe, boolean linGrayCollapse, String formula
+    ) {
+    }
+
+    /**
+     * Evaluates how a single 24-bit Java RGB color renders on Bedrock 2D UI or Item Lore/Tooltip
+     * ({@code classicOnly=true}) in BOTH Big/Normal Window ({@code smoothstep}) and Small Window ({@code linear}).
+     */
+    public static UiColorComparison inspectUiOrLoreColor(int rgb, boolean bold, boolean mobileUi, boolean classicOnly) {
+        int r = (rgb >> 16) & 0xFF;
+        int g = (rgb >> 8) & 0xFF;
+        int b = rgb & 0xFF;
+        ResolvedMatch match = resolveTextMatch(r, g, b, bold, HologramShadowMapper.ShadowMode.NONE, 94, true, mobileUi, classicOnly);
+        if (match == null || match.mult == null) {
+            return new UiColorComparison(rgb & 0xFFFFFF, rgb & 0xFFFFFF, rgb & 0xFFFFFF, 0f, 0f, false, "unresolved");
+        }
+        Multiplier m = match.mult;
+        int linR, linG, linB, ssR, ssG, ssB;
+        String desc;
+        if (match.vanilla || match.entry == null) {
+            desc = "vanilla §" + m.code;
+            linR = m.r; linG = m.g; linB = m.b;
+            ssR = m.r; ssG = m.g; ssB = m.b;
+        } else {
+            PaletteEntry e = match.entry;
+            linR = (e.rawR * m.r) / 255; linG = (e.rawG * m.g) / 255; linB = (e.rawB * m.b) / 255;
+            ssR = (e.smoothR * m.r) / 255; ssG = (e.smoothG * m.g) / 255; ssB = (e.smoothB * m.b) / 255;
+            String pTag = e.preCompensatedUi ? (bold ? "UB" : "UN") : (bold ? "B" : "N");
+            desc = "§" + m.code + "*" + pTag + "(" + e.r + "," + e.g + "," + e.b + ")";
+        }
+        float[] tLab = toOklab(r, g, b);
+        float[] sLab = toOklab(ssR, ssG, ssB);
+        float[] lLab = toOklab(linR, linG, linB);
+        float sDe = (float) Math.sqrt((tLab[0] - sLab[0]) * (tLab[0] - sLab[0])
+                + (tLab[1] - sLab[1]) * (tLab[1] - sLab[1])
+                + (tLab[2] - sLab[2]) * (tLab[2] - sLab[2]));
+        float lDe = (float) Math.sqrt((tLab[0] - lLab[0]) * (tLab[0] - lLab[0])
+                + (tLab[1] - lLab[1]) * (tLab[1] - lLab[1])
+                + (tLab[2] - lLab[2]) * (tLab[2] - lLab[2]));
+        float tChroma = (float) Math.sqrt(tLab[1] * tLab[1] + tLab[2] * tLab[2]);
+        float lChroma = (float) Math.sqrt(lLab[1] * lLab[1] + lLab[2] * lLab[2]);
+        boolean linGray = (tChroma >= 0.08f && lChroma < 0.035f) || (lLab[0] - tLab[0] < -0.20f);
+        int ssRgb = ((ssR & 0xFF) << 16) | ((ssG & 0xFF) << 8) | (ssB & 0xFF);
+        int linRgb = ((linR & 0xFF) << 16) | ((linG & 0xFF) << 8) | (linB & 0xFF);
+        return new UiColorComparison(rgb & 0xFFFFFF, ssRgb, linRgb, sDe, lDe, linGray, desc);
+    }
+
+    /**
+     * Extracts every distinct custom 24-bit RGB color (Adventure {@link TextColor} or legacy {@code §x§R§R§G§G§B§B})
+     * from a Paper/Adventure {@link Component} tree (used for GUI title &amp; Item Lore auditing).
+     */
+    public static void extractCustomRgbColors(Component comp, java.util.Set<Integer> out) {
+        if (comp == null || out == null) {
+            return;
+        }
+        TextColor col = comp.color();
+        if (isCustomRgb(col)) {
+            out.add(((col.red() & 0xFF) << 16) | ((col.green() & 0xFF) << 8) | (col.blue() & 0xFF));
+        }
+        if (comp instanceof net.kyori.adventure.text.TextComponent tc) {
+            String s = tc.content();
+            for (int i = 0, len = s.length(); i + 13 < len; i++) {
+                if (s.charAt(i) == '\u00A7' && (s.charAt(i + 1) == 'x' || s.charAt(i + 1) == 'X')) {
+                    int val = 0;
+                    boolean ok = true;
+                    for (int k = 0; k < 6; k++) {
+                        if (s.charAt(i + 2 + k * 2) != '\u00A7') { ok = false; break; }
+                        int d = Character.digit(s.charAt(i + 3 + k * 2), 16);
+                        if (d < 0) { ok = false; break; }
+                        val = (val << 4) | d;
+                    }
+                    if (ok && isCustomRgb((val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF)) {
+                        out.add(val & 0xFFFFFF);
+                        i += 13;
+                    }
+                }
+            }
+        }
+        for (Component child : comp.children()) {
+            extractCustomRgbColors(child, out);
+        }
+    }
+
     /**
      * Audits how {@link RgbGlyphMapper} resolves a single 24-bit Java RGB color for either
      * 3D world holograms ({@code uiMode=false}) or 2D UI ({@code uiMode=true}).
@@ -3799,14 +3933,8 @@ public final class RgbGlyphMapper {
             ssR = m.r; ssG = m.g; ssB = m.b;
         } else {
             PaletteEntry e = match.entry;
-            int rawR = e.preCompensatedUi ? inverseSmoothstepByte(e.r) : e.r;
-            int rawG = e.preCompensatedUi ? inverseSmoothstepByte(e.g) : e.g;
-            int rawB = e.preCompensatedUi ? inverseSmoothstepByte(e.b) : e.b;
-            linR = (rawR * m.r) / 255; linG = (rawG * m.g) / 255; linB = (rawB * m.b) / 255;
-            int sr = e.preCompensatedUi ? e.r : smoothstepByte(e.r);
-            int sg = e.preCompensatedUi ? e.g : smoothstepByte(e.g);
-            int sb2 = e.preCompensatedUi ? e.b : smoothstepByte(e.b);
-            ssR = (sr * m.r) / 255; ssG = (sg * m.g) / 255; ssB = (sb2 * m.b) / 255;
+            linR = (e.rawR * m.r) / 255; linG = (e.rawG * m.g) / 255; linB = (e.rawB * m.b) / 255;
+            ssR = (e.smoothR * m.r) / 255; ssG = (e.smoothG * m.g) / 255; ssB = (e.smoothB * m.b) / 255;
             String pTag = e.preCompensatedUi ? (bold ? "UB" : "UN") : (bold ? "B" : "N");
             desc = "§" + m.code + "*" + pTag + "(" + e.r + "," + e.g + "," + e.b + ")";
         }
@@ -4268,9 +4396,13 @@ public final class RgbGlyphMapper {
         List<LiveUiColorRecord> all = new ArrayList<>(LIVE_UI_AUDIT.values());
         all.sort((a, b) -> Float.compare(b.deltaOklab(), a.deltaOklab()));
 
-        int mobCount = 0, pcCount = 0, warnCount = 0, failCount = 0, darkCollapseCount = 0;
-        float sumMobDe = 0f, maxMobDe = 0f, sumPcDe = 0f, maxPcDe = 0f;
+        int mobCount = 0, pcCount = 0, loreCount = 0, warnCount = 0, failCount = 0, darkCollapseCount = 0, linGrayCount = 0;
+        float sumMobDe = 0f, maxMobDe = 0f, sumPcDe = 0f, maxPcDe = 0f, maxLoreDe = 0f;
         for (LiveUiColorRecord r : all) {
+            if (r.classicOnly()) {
+                loreCount++;
+                if (r.deltaOklab() > maxLoreDe) maxLoreDe = r.deltaOklab();
+            }
             if (r.mobileUi()) {
                 mobCount++;
                 sumMobDe += r.deltaOklab();
@@ -4282,31 +4414,60 @@ public final class RgbGlyphMapper {
             }
             boolean darkCollapse = r.deltaL() < -0.10f;
             if (darkCollapse) darkCollapseCount++;
-            if (r.deltaOklab() >= 0.10f || darkCollapse) failCount++;
-            else if (r.deltaOklab() >= 0.055f) warnCount++;
+            if (r.linGrayCollapse()) linGrayCount++;
+            if (r.deltaOklab() >= 0.10f || darkCollapse || r.linGrayCollapse()) failCount++;
+            else if (r.deltaOklab() >= 0.045f) warnCount++;
         }
         String status = failCount > 0 ? ("[FAIL: " + failCount + " COLOR ISSUE(S)]")
                 : (warnCount > 0 ? ("[WARN: " + warnCount + " SLIGHT DRIFT]") : "[PASS]");
         sink.accept(String.format(java.util.Locale.ROOT,
-                "[UiColorAudit-Summary] %s | total=%d (mob=%d avgDE=%.4f maxDE=%.4f | pc=%d avgDE=%.4f maxDE=%.4f) warn=%d fail=%d darkCollapse=%d",
-                status, all.size(),
+                "[UiColorAudit-Summary] %s | total=%d (lore=%d maxDE=%.4f | mob=%d avgDE=%.4f maxDE=%.4f | pc=%d avgDE=%.4f maxDE=%.4f) warn=%d fail=%d dark=%d linGray=%d",
+                status, all.size(), loreCount, maxLoreDe,
                 mobCount, mobCount > 0 ? (sumMobDe / mobCount) : 0f, maxMobDe,
                 pcCount, pcCount > 0 ? (sumPcDe / pcCount) : 0f, maxPcDe,
-                warnCount, failCount, darkCollapseCount));
+                warnCount, failCount, darkCollapseCount, linGrayCount));
 
         int limit = Math.min(all.size(), 40);
         for (int i = 0; i < limit; i++) {
             LiveUiColorRecord r = all.get(i);
             boolean darkCollapse = r.deltaL() < -0.10f;
-            String tag = (r.deltaOklab() >= 0.10f || darkCollapse)
-                    ? (darkCollapse ? "[FAIL-DARK]" : "[FAIL]")
-                    : (r.deltaOklab() >= 0.055f ? "[WARN]" : (r.deltaOklab() < 0.015f ? "[EXACT]" : "[OK]"));
+            String tag = (r.deltaOklab() >= 0.10f || darkCollapse || r.linGrayCollapse())
+                    ? (r.linGrayCollapse() ? "[FAIL-LIN-GRAY]" : (darkCollapse ? "[FAIL-DARK]" : "[FAIL]"))
+                    : (r.deltaOklab() >= 0.045f ? "[WARN]" : (r.deltaOklab() < 0.018f ? "[EXACT]" : "[OK]"));
+            String kind = r.classicOnly() ? "LORE" : "2D-UI";
             sink.accept(String.format(java.util.Locale.ROOT,
-                    "  %s mob=%s bold=%s classic=%s Java=#%06X -> [%s] lin=#%06X ss=#%06X dE=%.4f dL=%+.3f",
-                    tag, r.mobileUi(), r.bold(), r.classicOnly(), r.targetRgb(),
-                    r.formula(), r.linearRgb(), r.smoothRgb(), r.deltaOklab(), r.deltaL()));
+                    "  %s [%s] mob=%s bold=%s Java=#%06X -> [%s] big(ss)=#%06X(dE=%.4f,dL=%+.3f) small(lin)=#%06X(dE=%.4f)",
+                    tag, kind, r.mobileUi(), r.bold(), r.targetRgb(),
+                    r.formula(), r.smoothRgb(), r.deltaOklab(), r.deltaL(), r.linearRgb(), r.linDeltaOklab()));
         }
         return all.size();
+    }
+
+    /**
+     * Collects distinct live 2D-UI / Lore RGB colors whose Smoothstep error exceeds {@code threshold}
+     * or that collapse to gray in Small Window Linear mode, so {@code /vinixbedrock debug} can auto-optimize them.
+     */
+    public static List<Integer> collectDriftingLiveUiColors(float threshold) {
+        if (LIVE_UI_AUDIT.isEmpty()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<Integer> drifting = new java.util.LinkedHashSet<>();
+        for (LiveUiColorRecord r : LIVE_UI_AUDIT.values()) {
+            if (r.deltaOklab() >= threshold || r.deltaL() < -0.10f || r.linGrayCollapse()) {
+                int rgb = r.targetRgb() & 0xFFFFFF;
+                if (isCustomRgb((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)) {
+                    drifting.add(rgb);
+                }
+            }
+        }
+        return new ArrayList<>(drifting);
+    }
+
+    /**
+     * Clears recorded live UI audit records so a subsequent debug check reflects fresh matches after cache/pack refresh.
+     */
+    public static void clearLiveUiAudit() {
+        LIVE_UI_AUDIT.clear();
     }
 
     /**

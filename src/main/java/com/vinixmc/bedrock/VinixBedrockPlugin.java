@@ -98,6 +98,28 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
     private static final boolean autoBakeServerPack = true;
     private static final boolean bedrockFormsRgb = true;
     private ServerRgbOptimizer rgbOptimizer;
+    private volatile String embeddedPackSha256Hex;
+
+    ServerRgbOptimizer getRgbOptimizer() {
+        return rgbOptimizer;
+    }
+
+    String getEmbeddedPackSha256Hex() {
+        String cached = this.embeddedPackSha256Hex;
+        if (cached != null) {
+            return cached;
+        }
+        try (InputStream in = VinixBedrockPlugin.class.getResourceAsStream(PACK_RESOURCE)) {
+            if (in != null) {
+                byte[] bytes = in.readAllBytes();
+                String hex = bytesToHexShort(sha256(bytes));
+                this.embeddedPackSha256Hex = hex;
+                return hex;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
 
     private volatile boolean guiGlassSwapReady = false;
     private volatile String flatGlassStatusDetail = "not checked yet";
@@ -105,6 +127,7 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
     private volatile boolean geyserCommandHookActive = false;
     private volatile boolean debugHolograms = false;
     private volatile boolean debugRgb = false;
+    private volatile java.util.logging.Handler liveDebugLogHandler = null;
     private volatile Object savedGeyserCommandRegistry;
     private volatile Object savedGeyserCommandMap;
     private volatile boolean geyserImplMissing = false;
@@ -128,13 +151,13 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
     public void onEnable() {
         saveDefaultConfig();
         reloadSettings();
-        this.rgbOptimizer = new ServerRgbOptimizer(this);
-        this.rgbOptimizer.loadCachedStateOnStartup();
-        RgbGlyphMapper.setRgbOptimizer(this.rgbOptimizer);
         if (autoSyncGeyserFiles && !isGeyserAlreadyStarted()) {
             syncBestAvailableResourcePack();
             syncEmbeddedGlassMappings();
         }
+        this.rgbOptimizer = new ServerRgbOptimizer(this);
+        this.rgbOptimizer.loadCachedStateOnStartup();
+        RgbGlyphMapper.setRgbOptimizer(this.rgbOptimizer);
         checkGeyserCustomContentConfig();
 
         this.packetListener = new BedrockChatPacketListener(this);
@@ -194,11 +217,13 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
     @Override
     public void onDisable() {
         // Unregister PacketEvents listener FIRST so no Netty threads enter callbacks during teardown
+        stopLiveDebugLogMirror();
         if (listenerRef != null) {
             PacketEvents.getAPI().getEventManager().unregisterListener(listenerRef);
             listenerRef = null;
         }
         RgbGlyphMapper.setRgbOptimizer(null);
+        BedrockChatPacketListener.setDynamicChest24BitColors(java.util.Collections.emptyList());
         if (rgbOptimizer != null) {
             rgbOptimizer.flushLearnedColorsSync();
             rgbOptimizer = null;
@@ -712,14 +737,27 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             File genDir = getGeneratedDataDir();
             File optimized = new File(genDir, "VinixMC-optimized.mcpack");
             File dynPal = new File(genDir, "dynamic_rgb_palette.txt");
-            if (optimized.isFile() && optimized.length() > 1024 && dynPal.isFile()) {
+            File dynChest = new File(genDir, "dynamic_chest_24bit.txt");
+            if (optimized.isFile() && optimized.length() > 1024) {
+                String embSha = getEmbeddedPackSha256Hex();
+                boolean validChest = false;
+                boolean validPal = false;
                 try {
-                    List<String> lines = Files.readAllLines(dynPal.toPath(), java.nio.charset.StandardCharsets.UTF_8);
-                    if (!lines.isEmpty() && ServerRgbOptimizer.DYNAMIC_PACK_FORMAT_HEADER.equals(lines.get(0).trim())) {
+                    if (dynChest.isFile()) {
+                        List<String> lines = Files.readAllLines(dynChest.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+                        validChest = ServerRgbOptimizer.isValidDynamicChest24Lines(lines, embSha);
+                    }
+                    if (dynPal.isFile()) {
+                        List<String> lines = Files.readAllLines(dynPal.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+                        validPal = !lines.isEmpty() && ServerRgbOptimizer.DYNAMIC_PACK_FORMAT_HEADER.equals(lines.get(0).trim());
+                    }
+                    if (validChest || validPal) {
                         syncOptimizedPackToGeyser(optimized);
                         return;
                     }
+                    // Stale or older-plugin-version optimized pack -> clean up and sync fresh embedded pack
                     Files.deleteIfExists(dynPal.toPath());
+                    Files.deleteIfExists(dynChest.toPath());
                     Files.deleteIfExists(new File(genDir, "dynamic_rgb.sig").toPath());
                     Files.deleteIfExists(optimized.toPath());
                 } catch (IOException ignored) {
@@ -1227,13 +1265,16 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             if (rgbOptimizer != null) {
                 sender.sendMessage(Component.text(
                         String.format(Locale.ROOT,
-                                "Server Auto-RGB: %d colors (%d configs, %d JARs, %d live) | %d custom palettes | Avg dE=%.4f",
+                                "Server Auto-RGB: %d colors (%d configs, %d JARs, %d live) | %d dynPalettes, %d/%d dynChest24 | Avg dE=%.4f%s",
                                 rgbOptimizer.getDiscoveredColorCount(),
                                 rgbOptimizer.getLastScannedFiles(),
                                 rgbOptimizer.getLastScannedJars(),
                                 rgbOptimizer.getRuntimeLearnedCount(),
                                 rgbOptimizer.getActiveDynamicPaletteCount(),
-                                rgbOptimizer.getMeanUiDeltaOklab()
+                                rgbOptimizer.getActiveDynamicChest24Count(),
+                                rgbOptimizer.getStagedDynamicChest24Count(),
+                                rgbOptimizer.getMeanUiDeltaOklab(),
+                                rgbOptimizer.isPackRestartRecommended() ? " (restart once to activate staged pack)" : ""
                         ),
                         NamedTextColor.AQUA
                 ));
@@ -1283,9 +1324,11 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             debugHolograms = false;
             RgbGlyphMapper.setDebugLogger(enable ? getLogger() : null);
             if (!enable) {
-                sender.sendMessage(Component.text("[VinixBedrock] Unified Debug: OFF", NamedTextColor.AQUA));
+                stopLiveDebugLogMirror();
+                sender.sendMessage(Component.text("[VinixBedrock] Unified Debug: OFF (live console log saved to plugins/VinixBedrock/debug/latest.txt)", NamedTextColor.AQUA));
                 return true;
             }
+            stopLiveDebugLogMirror();
             java.util.List<String> reportLines = new java.util.ArrayList<>();
             java.util.function.Consumer<String> logLine = line -> {
                 reportLines.add(line);
@@ -1316,23 +1359,71 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             }
             reportLines.add("--- [3] WORLD & FANCYHOLOGRAMS SCAN (" + (int) scanRadius + "b) ---");
             int worldExtra = appendWorldHologramScan(sender, scanRadius, logLine);
-            reportLines.add("--- [4] MOBILE & 2D-UI COLOR ACCURACY AUDIT ---");
+            reportLines.add("--- [4] MOBILE, LORE & 2D-UI COLOR ACCURACY AUDIT ---");
             uiColorAudited = RgbGlyphMapper.dumpLiveUiColorAudit(logLine);
+            java.util.LinkedHashSet<Integer> driftingUiColors = new java.util.LinkedHashSet<>(
+                    RgbGlyphMapper.collectDriftingLiveUiColors(0.045f));
+            reportLines.add("--- [4B] GUI TITLE & ITEM LORE COLOR AUDIT ---");
+            int guiLoreColors = 0;
+            java.util.LinkedHashSet<Integer> uncoveredChestTitles = new java.util.LinkedHashSet<>();
+            if (packetListener != null) {
+                guiLoreColors += packetListener.dumpGuiAndLoreAudit(logLine, driftingUiColors);
+                packetListener.collectUncoveredChestTitleColors(uncoveredChestTitles);
+            }
+            guiLoreColors += scanOnlineInventoriesForLoreAudit(logLine, driftingUiColors);
+            boolean autoFixTriggered = false;
+            if (rgbOptimizer != null) {
+                for (int rgb : uncoveredChestTitles) {
+                    rgbOptimizer.recordPriorityChestTitleColor((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+                }
+                if (rgbOptimizer.needsRebakeForDebug(driftingUiColors, uncoveredChestTitles)) {
+                    for (int rgb : driftingUiColors) {
+                        rgbOptimizer.recordPriorityLiveColor((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+                    }
+                    RgbGlyphMapper.clearCache();
+                    autoFixTriggered = true;
+                    logLine.accept(String.format(Locale.ROOT,
+                            "[UiColorAudit-AutoFix] Queued pack re-bake (uncoveredChest24=%d, driftingUi=%d, audited=%d).",
+                            uncoveredChestTitles.size(), driftingUiColors.size(), guiLoreColors));
+                    final int targetCount = uncoveredChestTitles.size() + driftingUiColors.size();
+                    rgbOptimizer.triggerAsyncOptimization(true, () -> {
+                        String extra = rgbOptimizer.isPackRestartRecommended()
+                                ? " Restart once to activate the newly baked pack on Bedrock."
+                                : " Pack already synced & cache refreshed.";
+                        sender.sendMessage(Component.text(
+                                "[VinixBedrock] Auto-RGB optimized " + targetCount + " GUI/UI color(s) ("
+                                        + rgbOptimizer.getStagedDynamicChest24Count() + " dynamic Chest24, "
+                                        + rgbOptimizer.getActiveDynamicPaletteCount() + " dynamic palettes)." + extra,
+                                NamedTextColor.AQUA
+                        ));
+                    });
+                } else {
+                    String statusNote = rgbOptimizer.isPackRestartRecommended()
+                            ? "staged pack ready -> restart once to activate"
+                            : "no re-bake needed";
+                    logLine.accept(String.format(Locale.ROOT,
+                            "[UiColorAudit-AutoFix] Audited %d GUI/Lore color(s) (chest24Dyn=%d/%d, nonExactLore=%d within Bedrock bitmap limits; %s).",
+                            guiLoreColors, rgbOptimizer.getActiveDynamicChest24Count(),
+                            rgbOptimizer.getStagedDynamicChest24Count(), driftingUiColors.size(), statusNote));
+                }
+            }
             if (packetListener != null) {
                 reportLines.add("--- [5] CLIENT LAG, FPS DROP & RENDERDRAGON LOAD AUDIT ---");
                 packetListener.dumpClientLagAudit(logLine);
             }
             reportLines.add(String.format(Locale.ROOT,
-                    "===== END UNIFIED DEBUG (clients=%d, shadows=%d, grads=%d, uiColors=%d, bgRefreshed=%d, worldExtra=%d) =====",
-                    clientAudited, shadowAudited, gradAudited, uiColorAudited, bgRefreshed, worldExtra));
+                    "===== END UNIFIED DEBUG (clients=%d, shadows=%d, grads=%d, uiColors=%d, guiLoreColors=%d, drifting=%d, autoFix=%s, bgRefreshed=%d, worldExtra=%d) =====",
+                    clientAudited, shadowAudited, gradAudited, uiColorAudited, guiLoreColors, driftingUiColors.size(), autoFixTriggered, bgRefreshed, worldExtra));
             File debugDir = new File(getDataFolder(), "debug");
             File reportFile = new File(debugDir, "debug-" + stamp + ".txt");
             File latestFile = new File(debugDir, "latest.txt");
             boolean saved = false;
             try {
                 if (!debugDir.exists()) debugDir.mkdirs();
+                reportLines.add("--- [6] LIVE CONSOLE DEBUG STREAM (recording all plugin console logs until /vinixbedrock debug OFF) ---");
                 java.nio.file.Files.write(reportFile.toPath(), reportLines, java.nio.charset.StandardCharsets.UTF_8);
                 java.nio.file.Files.write(latestFile.toPath(), reportLines, java.nio.charset.StandardCharsets.UTF_8);
+                startLiveDebugLogMirror(reportFile, latestFile);
                 saved = true;
             } catch (Exception ex) {
                 getLogger().warning("Failed to write debug report: " + ex.getMessage());
@@ -1341,13 +1432,205 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
                     String.format(Locale.ROOT,
                             "[VinixBedrock] Unified Debug ON | audited %d hologram(s) + %d gradient(s) + %d world scan (%db)%s",
                             shadowAudited, gradAudited, worldExtra, (int) scanRadius,
-                            saved ? (" -> plugins/VinixBedrock/debug/" + reportFile.getName()) : " (check console)"),
+                            saved ? (" -> live mirror active in plugins/VinixBedrock/debug/" + reportFile.getName() + " & latest.txt") : " (check console)"),
                     NamedTextColor.GREEN
             ));
             return true;
         }
         sender.sendMessage(Component.text("Usage: /" + label + " <reload|status|debug>", NamedTextColor.YELLOW));
         return true;
+    }
+
+    private synchronized void startLiveDebugLogMirror(File reportFile, File latestFile) {
+        stopLiveDebugLogMirror();
+        try {
+            final java.io.BufferedWriter wReport = java.nio.file.Files.newBufferedWriter(
+                    reportFile.toPath(), java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            final java.io.BufferedWriter wLatest = java.nio.file.Files.newBufferedWriter(
+                    latestFile.toPath(), java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            final java.time.format.DateTimeFormatter timeFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
+            final long maxBytes = 5L * 1024L * 1024L;
+
+            java.util.logging.Handler handler = new java.util.logging.Handler() {
+                private final Object ioLock = new Object();
+                private long bytesWritten = 0L;
+                private boolean closed = false;
+                private boolean cappedNotified = false;
+
+                @Override
+                public void publish(java.util.logging.LogRecord record) {
+                    if (record == null || closed) return;
+                    String msg = record.getMessage();
+                    if (msg == null) msg = "";
+                    Object[] params = record.getParameters();
+                    if (params != null && params.length > 0) {
+                        try {
+                            msg = java.text.MessageFormat.format(msg, params);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    String ts = java.time.LocalTime.now().format(timeFmt);
+                    String lvl = record.getLevel() != null ? record.getLevel().getName() : "INFO";
+                    StringBuilder sb = new StringBuilder(msg.length() + 32);
+                    sb.append('[').append(ts).append(' ').append(lvl).append("] ").append(msg).append('\n');
+                    Throwable thrown = record.getThrown();
+                    if (thrown != null) {
+                        java.io.StringWriter sw = new java.io.StringWriter();
+                        thrown.printStackTrace(new java.io.PrintWriter(sw));
+                        sb.append(sw);
+                    }
+                    String line = sb.toString();
+                    synchronized (ioLock) {
+                        if (closed) return;
+                        if (bytesWritten >= maxBytes) {
+                            if (!cappedNotified) {
+                                cappedNotified = true;
+                                try {
+                                    String capMsg = "[LiveDebugMirror] Reached 5MB cap; run /vinixbedrock debug again for a fresh file.\n";
+                                    wReport.write(capMsg);
+                                    wLatest.write(capMsg);
+                                    wReport.flush();
+                                    wLatest.flush();
+                                } catch (IOException ignored) {
+                                }
+                            }
+                            return;
+                        }
+                        try {
+                            wReport.write(line);
+                            wLatest.write(line);
+                            wReport.flush();
+                            wLatest.flush();
+                            bytesWritten += line.length();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+
+                @Override
+                public void flush() {
+                    synchronized (ioLock) {
+                        if (closed) return;
+                        try { wReport.flush(); } catch (IOException ignored) {}
+                        try { wLatest.flush(); } catch (IOException ignored) {}
+                    }
+                }
+
+                @Override
+                public void close() {
+                    synchronized (ioLock) {
+                        if (closed) return;
+                        closed = true;
+                        try {
+                            String end = "===== LIVE CONSOLE DEBUG STREAM CLOSED (" + java.time.LocalTime.now().format(timeFmt) + ") =====\n";
+                            wReport.write(end);
+                            wLatest.write(end);
+                            wReport.flush();
+                            wLatest.flush();
+                        } catch (IOException ignored) {
+                        }
+                        try { wReport.close(); } catch (IOException ignored) {}
+                        try { wLatest.close(); } catch (IOException ignored) {}
+                    }
+                }
+            };
+            handler.setLevel(java.util.logging.Level.ALL);
+            getLogger().addHandler(handler);
+            this.liveDebugLogHandler = handler;
+        } catch (IOException ex) {
+            getLogger().warning("Failed to attach live debug log mirror: " + ex.getMessage());
+        }
+    }
+
+    private synchronized void stopLiveDebugLogMirror() {
+        java.util.logging.Handler h = this.liveDebugLogHandler;
+        this.liveDebugLogHandler = null;
+        if (h != null) {
+            try {
+                getLogger().removeHandler(h);
+            } catch (Throwable ignored) {
+            }
+            try {
+                h.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Scans all online players' open top GUI inventories and personal inventories for custom 24-bit RGB
+     * item names &amp; lore lines so {@code /vinixbedrock debug} captures and audits Lore colors immediately
+     * even when invoked from console or a Java admin account.
+     */
+    private int scanOnlineInventoriesForLoreAudit(
+            java.util.function.Consumer<String> sink, java.util.Set<Integer> outDriftingRgb
+    ) {
+        java.util.LinkedHashSet<Integer> foundColors = new java.util.LinkedHashSet<>();
+        int scannedItems = 0;
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            try {
+                org.bukkit.inventory.InventoryView view = p.getOpenInventory();
+                if (view != null) {
+                    Component title = view.title();
+                    if (title != null) {
+                        RgbGlyphMapper.extractCustomRgbColors(title, foundColors);
+                    }
+                    org.bukkit.inventory.Inventory top = view.getTopInventory();
+                    if (top != null) {
+                        for (org.bukkit.inventory.ItemStack item : top.getContents()) {
+                            scannedItems += collectPaperItemLoreColors(item, foundColors);
+                        }
+                    }
+                }
+                for (org.bukkit.inventory.ItemStack item : p.getInventory().getContents()) {
+                    scannedItems += collectPaperItemLoreColors(item, foundColors);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (foundColors.isEmpty()) {
+            return 0;
+        }
+        int drift = 0;
+        for (int rgb : foundColors) {
+            RgbGlyphMapper.UiColorComparison cmp = RgbGlyphMapper.inspectUiOrLoreColor(rgb, false, false, true);
+            boolean isDrift = cmp.smoothDe() >= 0.045f || cmp.linGrayCollapse();
+            if (isDrift) {
+                drift++;
+                outDriftingRgb.add(rgb);
+            }
+            sink.accept(String.format(Locale.ROOT,
+                    "  [INV-SCAN-LORE] Java=#%06X -> [%s] big(ss)=#%06X(dE=%.4f) small(lin)=#%06X(dE=%.4f) %s",
+                    rgb, cmp.formula(), cmp.smoothRgb(), cmp.smoothDe(), cmp.linearRgb(), cmp.linearDe(),
+                    isDrift ? "[DRIFT->AUTOFIX]" : "[OK]"));
+        }
+        sink.accept(String.format(Locale.ROOT,
+                "[InvLoreScan-Summary] itemsWithMeta=%d uniqueLoreColors=%d drifting=%d",
+                scannedItems, foundColors.size(), drift));
+        return foundColors.size();
+    }
+
+    private static int collectPaperItemLoreColors(org.bukkit.inventory.ItemStack item, java.util.Set<Integer> out) {
+        if (item == null || item.getType().isAir() || !item.hasItemMeta()) {
+            return 0;
+        }
+        org.bukkit.inventory.meta.ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return 0;
+        }
+        Component name = meta.displayName();
+        if (name != null) {
+            RgbGlyphMapper.extractCustomRgbColors(name, out);
+        }
+        java.util.List<Component> lore = meta.lore();
+        if (lore != null) {
+            for (Component line : lore) {
+                RgbGlyphMapper.extractCustomRgbColors(line, out);
+            }
+        }
+        return 1;
     }
 
     private void runFullDiagnostics(CommandSender sender) {
@@ -1420,7 +1703,9 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
         if (rgbOptimizer != null) {
             sendDiag(sender, "7. Auto-RGB: colors=" + rgbOptimizer.getDiscoveredColorCount()
                     + " dynPalettes=" + rgbOptimizer.getActiveDynamicPaletteCount()
-                    + " avgDE=" + String.format(Locale.ROOT, "%.4f", rgbOptimizer.getMeanUiDeltaOklab()));
+                    + " dynChest24=" + rgbOptimizer.getActiveDynamicChest24Count() + "/" + rgbOptimizer.getStagedDynamicChest24Count()
+                    + " avgDE=" + String.format(Locale.ROOT, "%.4f", rgbOptimizer.getMeanUiDeltaOklab())
+                    + (rgbOptimizer.isPackRestartRecommended() ? " restartToSync=true" : ""));
         }
 
         // 8. Tab List BossBar diagnostics
@@ -1443,7 +1728,7 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             }
             boolean bossHide = false, tabOrder = false, tabShadowNoBold = false, tabShadowTint24 = false;
             boolean hudItalicSync = false, chatItalicSync = false, sbItalicSync = false;
-            boolean tab24 = false, chatHud24 = false, abClean = false, titleClean = false, chatScr24 = false, sb24 = false;
+            boolean tab24 = false, chatHud24 = false, abClean = false, titleClean = false, chatScr24 = false, sb24 = false, chest24 = false;
             int hudBytes = 0, rowSlots = 0, hdrFtrSlots = 0, emojiShadowSheets = 0;
             int uiBleedChecked = 0, uiBleedOk = 0;
             try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(in, java.nio.charset.StandardCharsets.UTF_8)) {
@@ -1487,6 +1772,9 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
                         String s = new String(zis.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                         sb24 = s.contains("\"sb_rgb_13\"");
                         sbItalicSync = !s.contains("- '\\u00a7o'") && !s.contains("- '\\u00a7O'");
+                    } else if ("ui/chest_screen.json".equals(name)) {
+                        String s = new String(zis.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                        chest24 = s.contains("\"chest_rgb_16\"");
                     } else if (name.startsWith("font/glyph_6") && name.endsWith(".png") && name.length() == 17) {
                         char hex = Character.toUpperCase(name.charAt(12));
                         if ((hex >= '0' && hex <= '9') || hex == 'A') {
@@ -1519,13 +1807,13 @@ public final class VinixBedrockPlugin extends JavaPlugin implements CommandExecu
             boolean uiNoCjk = (cjkUiEntries == 0);
             boolean shadowItalicSync = hudItalicSync && chatItalicSync && sbItalicSync;
             boolean allOk = bossHide && tabOrder && tabShadowNoBold && shadowItalicSync && tabShadowTint24
-                    && tab24 && chatHud24 && chatScr24 && abClean && titleClean && sb24 && emojiSh25
+                    && tab24 && chatHud24 && chatScr24 && abClean && titleClean && sb24 && chest24 && emojiSh25
                     && alphaBleed && uiNoCjk;
             String packLine = (allOk ? "[ALL PASS] " : "[CHECK FAILED] ")
                     + "bossHide=" + bossHide + " tabOrder=" + tabOrder
                     + " tabShadow(noBold=" + tabShadowNoBold + ",italicSync=" + shadowItalicSync + ",tint24=" + tabShadowTint24 + ")"
                     + " hud(ab=" + abClean + ",title=" + titleClean + ")"
-                    + " 24bit(sb=" + sb24 + ",tab=" + tab24 + ",chat=" + (chatHud24 && chatScr24) + ")"
+                    + " 24bit(sb=" + sb24 + ",tab=" + tab24 + ",chat=" + (chatHud24 && chatScr24) + ",chest=" + chest24 + ")"
                     + " emojiSh25=" + emojiSh25
                     + " gui(alphaBleed=" + alphaBleed + ",uiNoCjk=" + uiNoCjk + (cjkUiEntries > 0 ? "[" + cjkUiEntries + "CJK!]" : "") + ")";
             int hudKb = hudBytes / 1024;
