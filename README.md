@@ -47,5 +47,5 @@ Bring authentic **Java Edition visuals** to **Geyser / Floodgate** Bedrock playe
 
 ## 💬 Support & Links
 
-- 💬 **Discord Support:** [Join Discord](https://discord.gg/dKh9tgrPme)
+- 💬 **Discord Support:** [Join Discord](https://discord.gg/9Qfz8PPmAJ)
 - 💙 **Donate:** [PayPal](https://paypal.me/egyptsmp)
